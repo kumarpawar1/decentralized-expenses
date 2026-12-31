@@ -75,3 +75,64 @@ pub fn project_balances(
     }
     Ok(result)
 }
+
+/// Aggregate suggestion, potentially larger than the maximum individual expense.
+/// Recording it requires separately bounded, authorized settlement events.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WideTransfer {
+    pub from: String,
+    pub to: String,
+    pub amount: i128,
+}
+
+/// Deterministic greedy settlement suggestions for a projected single currency.
+/// This does not transfer money or change the balance.
+pub fn settlement_plan_wide(
+    balances: &BTreeMap<String, i128>,
+) -> Result<Vec<WideTransfer>, MoneyError> {
+    if balances.len() > 100 {
+        return Err(MoneyError::ParticipantCount);
+    }
+    const LIMIT: i128 = (crate::MAX_MINOR as i128) * 100_000;
+    let (mut debtors, mut creditors) = (Vec::new(), Vec::new());
+    let mut total = 0_i128;
+    for (id, &balance) in balances {
+        if !valid_token(id, false) {
+            return Err(MoneyError::InvalidIdentifier);
+        }
+        if !(-LIMIT..=LIMIT).contains(&balance) {
+            return Err(MoneyError::OutOfRange);
+        }
+        total += balance;
+        match balance.cmp(&0) {
+            std::cmp::Ordering::Less => debtors.push((id.clone(), -balance)),
+            std::cmp::Ordering::Greater => creditors.push((id.clone(), balance)),
+            std::cmp::Ordering::Equal => {}
+        }
+    }
+    if total != 0 {
+        return Err(MoneyError::Unbalanced);
+    }
+    let order = |a: &(String, i128), b: &(String, i128)| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    debtors.sort_by(order);
+    creditors.sort_by(order);
+    let (mut d, mut c) = (0, 0);
+    let mut result = Vec::new();
+    while d < debtors.len() && c < creditors.len() {
+        let amount = debtors[d].1.min(creditors[c].1);
+        result.push(WideTransfer {
+            from: debtors[d].0.clone(),
+            to: creditors[c].0.clone(),
+            amount,
+        });
+        debtors[d].1 -= amount;
+        creditors[c].1 -= amount;
+        if debtors[d].1 == 0 {
+            d += 1;
+        }
+        if creditors[c].1 == 0 {
+            c += 1;
+        }
+    }
+    Ok(result)
+}

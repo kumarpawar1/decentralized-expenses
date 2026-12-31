@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 mod projection;
 mod splits;
-pub use projection::{project_balances, CurrencyBalances, Expense};
+pub use projection::{
+    project_balances, settlement_plan_wide, CurrencyBalances, Expense, WideTransfer,
+};
 pub use splits::{allocate, split, Allocation, SplitMethod};
 
 pub const MAX_MINOR: i64 = i64::MAX;

@@ -146,3 +146,31 @@ fn invalid_payloads_fail_closed() {
         Err(MoneyError::InvalidNote)
     );
 }
+
+#[test]
+fn wide_settlement_suggestions_conserve_projected_balances() {
+    use expense_money::settlement_plan_wide;
+    use std::collections::BTreeMap;
+    let amount = MAX_MINOR as i128 * 5;
+    let balances = BTreeMap::from([
+        ("a".to_string(), -amount),
+        ("b".to_string(), amount - 1),
+        ("c".to_string(), 1),
+    ]);
+    let plan = settlement_plan_wide(&balances).unwrap();
+    let mut remaining = balances.clone();
+    assert_eq!(plan[0].amount, amount - 1);
+    for payment in plan {
+        *remaining.get_mut(&payment.from).unwrap() += payment.amount;
+        *remaining.get_mut(&payment.to).unwrap() -= payment.amount;
+    }
+    assert!(remaining.values().all(|&x| x == 0));
+    assert_eq!(
+        settlement_plan_wide(&BTreeMap::from([("a".to_string(), i128::MIN)])),
+        Err(MoneyError::OutOfRange)
+    );
+    assert_eq!(
+        settlement_plan_wide(&BTreeMap::from([("a".to_string(), 1)])),
+        Err(MoneyError::Unbalanced)
+    );
+}
