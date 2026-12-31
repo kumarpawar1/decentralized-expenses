@@ -10,3 +10,5 @@ Future contributions must preserve the applicable license. No trademark license 
 The original Rust financial crate in crates/expense-money/ is also MIT OR Apache-2.0, including its synthetic test vectors.
 
 Rust financial-core dependency snapshot: sha2 0.10.9 (MIT OR Apache-2.0) is used for the deterministic tie-break. Its locked transitive packages declare MIT, MIT OR Apache-2.0, or the legacy MIT/Apache-2.0 dual-license notation (Cargo package metadata reviewed). See Cargo.lock; no third-party source is bundled. Full vulnerability and provenance review remains a release gate.
+
+The original Rust protocol crate in crates/expense-ledger/ and its synthetic test vectors are MIT OR Apache-2.0. It uses ed25519-dalek 2.2.0 for Ed25519 signing and strict verification. Its dependencies retain their own licenses; see Cargo.lock. Full transitive security and licensing review remains necessary before release.
