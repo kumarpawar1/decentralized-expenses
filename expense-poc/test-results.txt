@@ -1,0 +1,33 @@
+✔ exact decimal input and currency precision (4.458525ms)
+✔ allocation preserves totals even for €0.02 and refunds (4.860303ms)
+✔ 10,000 seeded allocation invariants and shuffled participant order (762.394082ms)
+✔ genesis must be pinned and signed (6.955253ms)
+✔ duplicate event is idempotent and balance sums to zero (7.119521ms)
+✔ tampering with any signed note or amount is rejected (2.997976ms)
+✔ nonmember and viewer cannot write (2.752184ms)
+✔ unknown group or epoch is rejected (1.746903ms)
+✔ rejects invalid financial allocation even if signed (2.296805ms)
+✔ out-of-order event is buffered and accepted when parent arrives (3.486504ms)
+✔ concurrent changes show original amount until explicit resolution, all orderings converge (4.850568ms)
+✔ late third edit reopens a resolved conflict (2.854108ms)
+✔ edit versus deletion conflicts; resolution can delete (2.441394ms)
+✔ cross-expense dependency and nonconcurrent resolution rejected (2.464138ms)
+✔ distinct real purchases with identical values are not deduplicated (1.640061ms)
+✔ currency balances remain separate (3.004205ms)
+✔ AES-GCM detects tampering, wrong group and wrong key (1.789818ms)
+✔ three independent peers reconcile via encrypted loopback transfers with no external server (33.25354ms)
+✔ encrypted snapshot can restore a clean replica and fails without key (8.490375ms)
+✔ upstream input objects cannot mutate accepted state (2.080999ms)
+✔ mutating a projection does not alter accepted ledger (1.768395ms)
+✔ independent concurrent roots for same expense ID are visible, not summed (1.522253ms)
+✔ 25 shuffled event delivery permutations converge (50.447653ms)
+✔ five split methods use exact minor units and reject invalid percentages (0.825679ms)
+✔ settlement plan preserves net balances, rejects corrupt debt total and is deterministic (0.423311ms)
+ℹ tests 25
+ℹ suites 0
+ℹ pass 25
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1252.770342

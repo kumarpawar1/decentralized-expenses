@@ -1,0 +1,27 @@
+name: Reference tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm test
+        working-directory: expense-poc
+      - run: python3 fixtures/verify_arithmetic.py
+        working-directory: expense-poc
+      - run: node fixtures/stress.mjs
+        working-directory: expense-poc
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: expense-iroh-lab
+      - run: npm test
+        working-directory: expense-iroh-lab

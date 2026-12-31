@@ -1,0 +1,17 @@
+{
+  "name": "expense-iroh-lab",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "node iroh-lab.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "AGPL-3.0-or-later",
+  "type": "commonjs",
+  "dependencies": {
+    "@number0/iroh": "1.2.0"
+  },
+  "private": true
+}

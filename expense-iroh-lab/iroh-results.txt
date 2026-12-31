@@ -1,0 +1,2 @@
+PASS: official Iroh N-API 1.2.0, minimal preset, relays disabled, direct IP QUIC selected, endpoint IDs authenticated, signed encrypted ledger replicated and converged.
+{"path":"direct IP","relay":false,"accepted":1}

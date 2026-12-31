@@ -1,0 +1,10 @@
+# Implementation roadmap
+- [x] Phase 1: original reference arithmetic, static membership signed event model, synthetic local transport and actual loopback Iroh proof of concept.
+- [ ] Phase 2: Rust workspace; fixed cross-language vectors; exact arithmetic and deterministic projection; property tests and fuzzing; CI gate. Specify canonical wire encoding and limits. Verify toolchain and dependency licenses.
+- [ ] Phase 3: native Android Compose and Rust FFI; offline storage and migration; exact/percentage/share/adjustment splits, expense history, settlement events. Emulator build and tests.
+- [ ] Phase 4: secure group invitations, authenticated membership and revocation, standardized E2EE candidate, device identity and recovery. Threat-model review and crash/replay tests.
+- [ ] Phase 5: Iroh Android binding proof, two-device Wi-Fi and cellular CGNAT tests, relay-off and independent relay fallback; background constraints and battery measurements.
+- [ ] Phase 6: optional async mailbox, bounded anti-entropy, attachments, non-English locales, CSV import/export, multi-currency UX and larger workload benchmarks.
+- [ ] Phase 7: dependency SBOM, independent security review, reproducible release signing, public beta with explicit safety gates, optional F-Droid distribution.
+
+No real expenses until security and data durability gates pass. No recurring paid infrastructure or billing activation.

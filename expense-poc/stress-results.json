@@ -1,0 +1,11 @@
+{
+  "members": 100,
+  "events": 1000,
+  "replicas": 2,
+  "converged": true,
+  "zeroSum": true,
+  "signedEnvelopeBytes": 994945,
+  "createAndAcceptMs": 733,
+  "replayMs": 334,
+  "projectionComparisonMs": 182
+}
