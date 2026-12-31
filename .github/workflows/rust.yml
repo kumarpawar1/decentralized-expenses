@@ -1,0 +1,17 @@
+name: Rust financial core
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  money:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustc +stable --version && cargo +stable --version
+      - run: cargo +stable test --workspace --locked
+      - run: node expense-poc/fixtures/generate_decimal_vectors.mjs | diff - crates/expense-money/tests/decimal-vectors.tsv
