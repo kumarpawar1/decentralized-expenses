@@ -8,10 +8,20 @@ jobs:
   money:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      matrix:
+        toolchain: ['1.85.1', stable]
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: rustc +stable --version && cargo +stable --version
-      - run: cargo +stable test --workspace --locked
+      - run: rustup toolchain install "${{ matrix.toolchain }}" --profile minimal --component rustfmt --component clippy
+      - run: rustc +${{ matrix.toolchain }} --version && cargo +${{ matrix.toolchain }} --version
+      - if: matrix.toolchain == '1.85.1'
+        run: cargo +${{ matrix.toolchain }} fmt --all -- --check
+      - if: matrix.toolchain == '1.85.1'
+        run: cargo +${{ matrix.toolchain }} clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo +${{ matrix.toolchain }} test --workspace --locked
       - run: node expense-poc/fixtures/generate_decimal_vectors.mjs | diff - crates/expense-money/tests/decimal-vectors.tsv
+      - run: python3 expense-poc/fixtures/verify_arithmetic.py --tsv | diff - crates/expense-money/tests/allocation-vectors.tsv
+      - run: node expense-poc/fixtures/generate_split_vectors.mjs | diff - crates/expense-money/tests/split-vectors.tsv

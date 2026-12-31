@@ -6,3 +6,6 @@ rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 publish = false
 description = "Exact minor-unit financial reference primitives"
+
+[dependencies]
+sha2 = { version = "=0.10.9", default-features = false }
