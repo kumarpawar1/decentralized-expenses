@@ -1,0 +1,15 @@
+# Experimental Rust signed ledger
+
+This is a fixed-roster, in-memory causal model, not a production security or synchronization protocol.
+
+## Identity and authentication
+A caller supplies an Ed25519 signing key. Membership IDs are SHA-256 of a domain label and a raw 32-byte verification key. A group genesis contains a nonce, creator/admin ID and sorted roster with Admin/Member/Viewer roles; the creator signs it and a recipient must pin its expected SHA-256 ID out of band. Keys are checked for weak points and signatures verified strictly using ed25519-dalek. A member can write or resolve any expense in the static group; viewers cannot. No joining, removal, key rotation, recovery or transport encryption is implemented.
+
+## Canonical representation
+A temporary versioned binary representation (not final deterministic CBOR) uses distinct ASCII domain labels, fixed-size IDs, signed i64 big-endian amounts, u64 epoch and u16 lengths for UTF-8 strings and sorted collections. Role/kind/payload tags are explicit. SHA-256 of the entire canonical body is the event ID; Ed25519 signs the same bytes. Genesis and event domains are distinct. All signed fields are verified, including notes, allocation maps and parents. Node independently reproduces one genesis and one event encoding, digest and deterministic Ed25519 signature. This format is deliberately incompatible with the earlier JSON laboratory. No untrusted binary parser yet; final wire encoding and migration rules must be reviewed before networking.
+
+## Causality and conflicts
+Create has no parents, edit and delete one, resolve at least two pairwise concurrent parents. Parents must be sorted, unique and in the same expense. Unknown parents buffer after authentication; duplicate IDs are idempotent. Ready invalid buffered events and their buffered descendants are excluded. Invalid direct arrivals are not persisted in a rejection map; pending descendants may need retry/eviction policy. When multiple heads exist, project the unique maximal common ancestor, if any, and expose every conflicting head. No unique ancestor means no active amount, not double counting. After an explicit resolution a late competing edit can reopen conflict. Balances are projected from selected active revisions and remain separate by currency.
+
+## Bounds and unresolved risks
+100 roster members, 32 parents, 32 KiB canonical event, 16 KiB genesis, 100,000 accepted/pending/rejected IDs, 1,000 pending, 256 events per missing query. These are engineering bounds, not a measured WAN or mobile throughput claim. The naive ancestor walks and pending scan can be expensive in hostile or large graphs; resource exhaustion, durable rejection/eviction, admission fairness, quotas and anti-entropy need more work. Limit exhaustion can prevent convergence until recovery policies are defined. No network decoder, persistence, crash recovery, key generation/storage, revocation, E2EE, settlement recording, or app UI. A compromised authorized key can sign malicious but valid expenses. Signatures provide authenticity, not confidentiality or proof of a real purchase. No real financial data.

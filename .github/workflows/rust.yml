@@ -27,3 +27,4 @@ jobs:
       - run: node expense-poc/fixtures/generate_split_vectors.mjs | diff - crates/expense-money/tests/split-vectors.tsv
       - if: matrix.toolchain == '1.85.1'
         run: rustup target add aarch64-linux-android --toolchain 1.85.1 && cargo +1.85.1 check --workspace --locked --target aarch64-linux-android
+      - run: node expense-poc/fixtures/generate_signed_ledger_vector.mjs | diff - crates/expense-ledger/tests/signed-vector.tsv
