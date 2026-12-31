@@ -16,3 +16,9 @@ Phase 2 second slice: all five Rust split methods, exact multi-payer/refund vali
 Phase 2 third slice: Rust fixed-roster signed genesis and event DAG; typed expense revisions, tombstones, explicit conflict resolution, bounded pending queue, deterministic projection and separate currency balances. Original versioned canonical binary bytes have a Node/Rust signature parity fixture. This is not the final interoperable wire encoding and has no decoder or durable outbox. Remaining: final encoding and strict decode, performance and fuzz review, settlement records, dynamic membership, encryption, durability and mobile integration.
 
 Phase 2 fourth slice: bounded experimental binary envelope decoding with explicit authenticated ingest, strict canonical round-trips, truncation/mutation and duplicate field rejection tests. Final wire protocol, persistence, actual transport synchronization and group rekeying remain open.
+
+Phase 2 fifth slice: encrypted SQLite local journal prototype with authenticated
+head, atomic acceptance and deterministic replay of signed arrivals, including
+pending events. Caller-supplied key and independent group pin; no production
+Android Keystore wrapping, backup, rollback-proof trusted checkpoint, migration,
+durable outbox, group E2EE or runtime FFI yet. See [local store](local-store.md).

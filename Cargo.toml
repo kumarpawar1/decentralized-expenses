@@ -1,3 +1,3 @@
 [workspace]
-members = ["crates/expense-money", "crates/expense-ledger"]
+members = ["crates/expense-money", "crates/expense-ledger", "crates/expense-store"]
 resolver = "2"

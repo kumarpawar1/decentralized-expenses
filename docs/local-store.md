@@ -1,0 +1,69 @@
+# Encrypted local journal (Phase 2 prototype)
+
+The AGPL-3.0-or-later `expense-store` crate is a device-local, one-group SQLite
+adapter for the portable signed ledger. It needs no server, accounts or paid
+service. It is not a production database or a release security claim.
+
+## Format v1 and acceptance
+
+- One encrypted canonical signed genesis and authenticated head in metadata;
+  one encrypted wire envelope per unique accepted or pending arrival, in
+  sequence order. Duplicate and directly invalid messages do not add records.
+  Pending events later rejected remain in the journal so replay preserves
+  rejected IDs and the same projection.
+- Bundled SQLite 3.53.2 via rusqlite 0.40.2 (tested with Rust 1.85.1).
+- XChaCha20-Poly1305 (RustCrypto) uses fresh 192-bit OS-random nonces for each
+  encryption; associated data binds the format version, externally pinned
+  group ID, record type and sequence. A device-local high-entropy 256-bit key
+  is supplied by the caller; never use a password, fixed key or signing key.
+- The encrypted head commits to the row count and SHA-256 chain over the
+  encrypted genesis and ordered ciphertexts. Missing/reordered records,
+  substitution with a different valid ciphertext, wrong keys and tampering
+  fail closed when opening. SQLite row lengths and ledger event counts are
+  bounded. SQLite pages/headers, sequence numbers, sizes, file sizes and timing
+  are not encrypted; this is **record encryption, not SQLCipher**.
+- A candidate ledger is staged in memory. An IMMEDIATE transaction appends
+  its encrypted record and replaces the encrypted head as a unit, using
+  DELETE rollback journal and synchronous FULL. In-memory changes become
+  visible only after a successful commit. On uncertain commit the handle is
+  invalid until reopened. A stale writer is refused if the head has changed.
+  Open uses a consistent SQLite read transaction and revalidates the signed
+  genesis, every envelope, and the authenticated head before exposing state.
+- A file is exclusively created; creation refuses to overwrite an existing
+  path. A failed initialization may leave an incomplete file; do not silently
+  recreate or overwrite it. Unix creation permissions are 0600. The runtime
+  must use an application-private directory and handle all errors, including
+  disk full and key loss. An existing handle is a snapshot of its own last
+  commit; reopen to observe other writers.
+
+## Verification and limitations
+
+Synthetic tests cover restart/replay, pending activation and rejection,
+conflict projection, invalid/duplicate arrivals, wrong key/group, ciphertext
+modification, deleted and reordered rows, valid ciphertext substitution,
+stale writer rejection, transaction failure and abrupt process exit with
+committed and deliberately uncommitted database changes. Process exit is
+not a physical power-loss or storage hardware test.
+
+A malicious replacement of the *entire* database with a valid earlier
+snapshot (or another authentic fork) is not detected without an independent
+trusted checkpoint. The store does not defend against an active attacker
+with write access to the open database/schema, OS compromise, arbitrary
+malicious SQLite binaries, or an attacker who can obtain the storage key.
+Never open SQLite files supplied by untrusted peers; ingest bounded signed
+wire envelopes instead. The decrypted state lives in process memory;
+no claim is made about zeroizing all decrypted application data or OS
+swap/crash dumps. The caller owns key lifecycle and clearing its key copies.
+No backup/export/import, key wrapping/recovery, multi-group indexing, encrypted
+attachments, dynamic membership, or group end-to-end encryption is implemented.
+
+Cloning the whole ledger on each ingest and replaying the complete journal
+on open favor correctness over performance; this is not yet a production
+large-group design. Batches, indexed incremental projection, durable outbox,
+authenticated checkpoint strategy, storage quotas, migrations and profiling
+are remaining work. Android integration requires a Keystore-wrapped random
+key, app-private no-backup directory policy and tests of lifecycle and
+process death, FFI and device builds. The CI Android target check compiles
+the bundled SQLite C source with Android NDK API 24; it does not link an APK
+or exercise runtime behavior. The final protocol and storage version may
+change before beta; never use real financial data in these prototypes.

@@ -28,6 +28,7 @@ pub struct Projection {
     pub expenses: Vec<SelectedExpense>,
     pub balances: CurrencyBalances,
 }
+#[derive(Clone)]
 pub struct Ledger {
     genesis: Genesis,
     roster: BTreeSet<String>,
