@@ -17,6 +17,7 @@ pub enum LedgerError {
     WrongGroup,
     InvalidEpoch,
     InvalidId,
+    InvalidWire,
     InvalidSignature,
     InvalidMembership,
     Forbidden,
@@ -110,7 +111,7 @@ pub struct Genesis {
 }
 
 // Experimental fixed, domain-separated canonical bytes. This is intentionally
-// not the final interoperable CBOR wire format; no untrusted byte decoder yet.
+// not the final interoperable CBOR wire format.
 impl GenesisBody {
     pub fn canonical_bytes(&self) -> Result<Vec<u8>> {
         if self.roster.is_empty() || self.roster.len() > MAX_MEMBERS || self.nonce == [0; 32] {
