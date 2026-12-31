@@ -8,3 +8,5 @@
 - [ ] Phase 7: dependency SBOM, independent security review, reproducible release signing, public beta with explicit safety gates, optional F-Droid distribution.
 
 No real expenses until security and data durability gates pass. No recurring paid infrastructure or billing activation.
+
+Phase 2 first slice: dependency-free Rust minor-unit parsing, exact allocation validation and settlement suggestions plus Node-generated decimal parity vectors. Weighted rounding, canonical protocol serialization, signing and causal projection are separate remaining work; no Android FFI yet.

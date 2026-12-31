@@ -6,3 +6,5 @@ Project-authored material is licensed as follows:
 - Third-party dependencies retain their own licenses. The Iroh lab pins @number0/iroh 1.2.0 (MIT OR Apache-2.0 per npm metadata); platform dependencies are listed in package-lock.json. No dependency binaries or upstream expense-app source are distributed here. A full transitive license and vulnerability review is still required before release.
 
 Future contributions must preserve the applicable license. No trademark license is implied.
+
+The original Rust financial crate in crates/expense-money/ is also MIT OR Apache-2.0, including its synthetic test vectors.
