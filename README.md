@@ -10,6 +10,22 @@ An original open-source, local-first expense-sharing project for families, frien
 - Transparent conflict handling, authenticated group membership and durable local backups.
 - Native Android UI; portable financial/protocol core for other platforms later.
 
+## Current implementation
+- Rust financial core: exact 64-bit minor units, five split methods, multiple payers, refunds, independent currency balances and wide settlement suggestions.
+- Experimental Rust signed ledger: authenticated fixed roster, causal expense revisions, explicit conflicts, bounded pending queue and binary envelope parser with authenticated ingest.
+- Node/Python reference arithmetic and loopback Iroh experiments remain independent regression oracles.
+
+Neither the native application nor production encryption, persistence, dynamic membership or WAN sync are implemented yet.
+
+## Build and test the Rust core
+From the repository root with Rust 1.85.1 or later:
+- `cargo test --workspace --locked`
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`
+- `rustup target add aarch64-linux-android && cargo check --workspace --locked --target aarch64-linux-android` (compile check, not an APK or link test)
+
+See [financial core](docs/financial-core.md) and [signed ledger](docs/signed-ledger.md).
+
 ## Reproduce the baseline
 - `cd expense-poc && npm test` (Node 22+)
 - From expense-poc: `python3 fixtures/verify_arithmetic.py`; `node fixtures/stress.mjs`

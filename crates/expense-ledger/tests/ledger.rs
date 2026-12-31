@@ -396,3 +396,140 @@ fn node_and_rust_canonical_bytes_hash_and_signatures_match() {
         assert_eq!(hex(&body), c[3]);
     }
 }
+
+#[test]
+fn wire_roundtrip_and_authenticated_ingest() {
+    let f = Fixture::new(1);
+    let wire = f.genesis.to_wire().unwrap();
+    assert_eq!(Genesis::from_wire(&wire).unwrap(), f.genesis);
+    let mut a = Ledger::from_genesis_wire(&wire, f.genesis.id).unwrap();
+    let mut b = f.ledger();
+    let c = f.create(123);
+    let e = f.event(1, 7, Kind::Edit, vec![c.id], Some(f.payload(456)));
+    for x in [&e, &c] {
+        let bytes = x.to_wire().unwrap();
+        assert_eq!(Event::from_wire(&bytes).unwrap(), *x);
+        a.ingest_wire(&bytes).unwrap();
+    }
+    for x in [&c, &e] {
+        add(&mut b, x);
+    }
+    assert_eq!(a.projection().unwrap(), b.projection().unwrap());
+    assert_eq!(a.inventory(), b.inventory());
+}
+#[test]
+fn wire_malformed_or_tampered_fails_without_ledger_mutation() {
+    let f = Fixture::new(1);
+    let mut l = f.ledger();
+    let valid = f.create(123).to_wire().unwrap();
+    for i in 0..valid.len() {
+        assert!(Event::from_wire(&valid[..i]).is_err(), "prefix length {i}");
+    }
+    let mut trailing = valid.clone();
+    trailing.push(0);
+    assert_eq!(Event::from_wire(&trailing), Err(LedgerError::InvalidWire));
+    let mut length = valid.clone();
+    length[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert_eq!(Event::from_wire(&length), Err(LedgerError::ResourceLimit));
+    let mut changed = valid.clone();
+    changed[5] ^= 1;
+    assert_eq!(l.ingest_wire(&changed), Err(LedgerError::InvalidId));
+    let mut signature = valid.clone();
+    let last = signature.len() - 1;
+    signature[last] ^= 1;
+    assert!(
+        Event::from_wire(&signature).is_ok(),
+        "structural decode does not authenticate"
+    );
+    assert_eq!(
+        l.ingest_wire(&signature),
+        Err(LedgerError::InvalidSignature)
+    );
+    assert!(l.inventory().is_empty());
+    assert_eq!(l.pending_count(), 0);
+    assert!(Event::from_wire(&f.genesis.to_wire().unwrap()).is_err());
+    assert!(Genesis::from_wire(&valid).is_err());
+    assert!(matches!(
+        Ledger::from_genesis_wire(&f.genesis.to_wire().unwrap(), [0; 32]),
+        Err(LedgerError::InvalidId)
+    ));
+}
+#[test]
+fn malformed_wire_mutations_fail_closed() {
+    let f = Fixture::new(1);
+    let mut l = f.ledger();
+    let bytes = f.create(123).to_wire().unwrap();
+    let mut state = 0x5eed_u32;
+    for _ in 0..500 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let mut changed = bytes.clone();
+        let index = state as usize % changed.len();
+        changed[index] ^= 1;
+        assert!(l.ingest_wire(&changed).is_err());
+    }
+    for len in [0, 1, 2, 3, 4, 32, 100, MAX_EVENT_WIRE_BYTES + 1] {
+        assert!(Event::from_wire(&vec![0; len]).is_err());
+    }
+    assert!(l.inventory().is_empty());
+}
+
+#[test]
+fn structural_parser_rejects_rehashed_malformed_bodies() {
+    use sha2::{Digest, Sha256};
+    let f = Fixture::new(1);
+    let event = f.create(123);
+    let body = event.body.canonical_bytes().unwrap();
+    // Rehash deliberately malformed bytes so tests reach the structural parser.
+    // The old signature is retained; decoding must reject malformed data even
+    // before authentication.
+    let rewrap = |body: &[u8]| {
+        let mut bytes = Vec::new();
+        bytes.extend((body.len() as u32).to_be_bytes());
+        bytes.extend(body);
+        bytes.extend(Sha256::digest(body));
+        bytes.extend(event.signature);
+        bytes
+    };
+    let kind_offset = b"decentralized-expenses/event/v1\0".len() + 32 + 8 + 32 + 32;
+    let payload_offset = kind_offset + 3; // create, zero parent count
+    for (offset, value) in [
+        (0, 0xff),
+        (kind_offset, 0xff),
+        (kind_offset + 1, 0xff),
+        (payload_offset, 0xff),
+        (payload_offset + 1, 0xff),
+    ] {
+        let mut changed = body.clone();
+        changed[offset] = value;
+        assert!(
+            Event::from_wire(&rewrap(&changed)).is_err(),
+            "offset {offset}"
+        );
+    }
+    let note_first = payload_offset + 1 + 2 + 3 + 8 + 2;
+    let mut invalid_utf8 = body.clone();
+    invalid_utf8[note_first] = 0xff;
+    assert_eq!(
+        Event::from_wire(&rewrap(&invalid_utf8)),
+        Err(LedgerError::InvalidWire)
+    );
+    let mut extra = body.clone();
+    extra.push(0);
+    assert_eq!(
+        Event::from_wire(&rewrap(&extra)),
+        Err(LedgerError::InvalidWire)
+    );
+    let mut truncated = body.clone();
+    truncated.pop();
+    assert!(Event::from_wire(&rewrap(&truncated)).is_err());
+    let mut duplicate = body.clone();
+    let payer_count = note_first + "synthetic".len();
+    let row_start = payer_count + 2;
+    let row = duplicate[row_start..row_start + 2 + 64 + 8].to_vec();
+    duplicate[payer_count..payer_count + 2].copy_from_slice(&2_u16.to_be_bytes());
+    duplicate.splice(row_start + row.len()..row_start + row.len(), row);
+    assert_eq!(
+        Event::from_wire(&rewrap(&duplicate)),
+        Err(LedgerError::InvalidWire)
+    );
+}

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Experimental fixed-membership signed ledger. No wire decoder, persistence,
+//! Experimental fixed-membership signed ledger. No durable persistence,
 //! live synchronization, key recovery or group encryption implemented here.
 mod model;
 mod replica;
+mod wire;
 pub use model::*;
 pub use replica::*;
+pub use wire::{MAX_EVENT_WIRE_BYTES, MAX_GENESIS_WIRE_BYTES};
