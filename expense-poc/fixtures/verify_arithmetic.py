@@ -1,5 +1,5 @@
 """Independent integer oracle and cross-language fixture generator; stdlib only."""
-import hashlib, json, random, subprocess
+import hashlib, json, random, subprocess, sys
 from pathlib import Path
 root=Path(__file__).resolve().parents[1]
 rng=random.Random(74192)
@@ -17,4 +17,10 @@ for i in range(2500):
     assert sum(map(int,result.values()))==total
     cases.append(dict(total=str(total),weights=weights,seed=seed,expected=result))
 proc=subprocess.run(['node',str(root/'fixtures/verify_arithmetic.mjs')],input=json.dumps(cases),text=True,capture_output=True,check=True)
-print(proc.stdout.strip())
+if sys.argv[1:] == ["--tsv"]:
+    for c in cases:
+        weights = ",".join(f"{p}:{v}" for p,v in sorted(c["weights"].items()))
+        expected = ",".join(f"{p}:{v}" for p,v in sorted(c["expected"].items()))
+        print("\t".join((c["total"], c["seed"], weights, expected)))
+else:
+    print(proc.stdout.strip())

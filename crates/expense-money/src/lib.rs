@@ -2,11 +2,29 @@
 //! Initial Rust port of exact financial primitives. Not a complete ledger.
 use std::collections::BTreeMap;
 
+mod projection;
+mod splits;
+pub use projection::{
+    project_balances, settlement_plan_wide, CurrencyBalances, Expense, WideTransfer,
+};
+pub use splits::{allocate, split, Allocation, SplitMethod};
+
 pub const MAX_MINOR: i64 = i64::MAX;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MoneyError {
-    InvalidFormat, UnknownCurrency, ExcessPrecision, OutOfRange,
-    ParticipantCount, InvalidSign, Unbalanced,
+    InvalidFormat,
+    UnknownCurrency,
+    ExcessPrecision,
+    OutOfRange,
+    ParticipantCount,
+    InvalidSign,
+    Unbalanced,
+    InvalidIdentifier,
+    InvalidWeight,
+    InvalidPercentage,
+    UnknownParticipant,
+    EventLimit,
+    InvalidNote,
 }
 
 pub fn exponent(currency: &str) -> Result<u32, MoneyError> {
@@ -57,10 +75,16 @@ pub fn parse_money(s: &str, currency: &str) -> Result<i64, MoneyError> {
         Some(_) => return Err(MoneyError::InvalidFormat),
         None => (unsigned, ""),
     };
-    if !canonical_whole(whole) { return Err(MoneyError::InvalidFormat); }
-    if frac.len() > e as usize { return Err(MoneyError::ExcessPrecision); }
+    if !canonical_whole(whole) {
+        return Err(MoneyError::InvalidFormat);
+    }
+    if frac.len() > e as usize {
+        return Err(MoneyError::ExcessPrecision);
+    }
     let whole: i128 = whole.parse().map_err(|_| MoneyError::OutOfRange)?;
-    let fraction: i128 = if frac.is_empty() { 0 } else {
+    let fraction: i128 = if frac.is_empty() {
+        0
+    } else {
         frac.parse().map_err(|_| MoneyError::InvalidFormat)?
     };
     let n = whole * 10_i128.pow(e) + fraction * 10_i128.pow(e - frac.len() as u32);
@@ -70,7 +94,9 @@ pub fn parse_money(s: &str, currency: &str) -> Result<i64, MoneyError> {
 /// An exact split must conserve amount and each share must have the proper sign.
 pub fn validate_exact(amount: i64, shares: &BTreeMap<String, i64>) -> Result<(), MoneyError> {
     bounded(amount as i128)?;
-    if shares.is_empty() || shares.len() > 100 { return Err(MoneyError::ParticipantCount); }
+    if shares.is_empty() || shares.len() > 100 {
+        return Err(MoneyError::ParticipantCount);
+    }
     let mut sum = 0_i128;
     for &value in shares.values() {
         bounded(value as i128)?;
@@ -79,12 +105,18 @@ pub fn validate_exact(amount: i64, shares: &BTreeMap<String, i64>) -> Result<(),
         }
         sum += value as i128;
     }
-    if sum != amount as i128 { return Err(MoneyError::Unbalanced); }
+    if sum != amount as i128 {
+        return Err(MoneyError::Unbalanced);
+    }
     Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Transfer { pub from: String, pub to: String, pub amount: i64 }
+pub struct Transfer {
+    pub from: String,
+    pub to: String,
+    pub amount: i64,
+}
 
 /// Deterministic greedy settlement plan for a single currency.
 /// This is a suggestion, not a financial event or a minimum-transfer proof.
@@ -95,10 +127,16 @@ pub fn settlement_plan(balances: &BTreeMap<String, i64>) -> Result<Vec<Transfer>
     for (id, &value) in balances {
         bounded(value as i128)?;
         sum += value as i128;
-        if value < 0 { debtors.push((id.clone(), -value)); }
-        if value > 0 { creditors.push((id.clone(), value)); }
+        if value < 0 {
+            debtors.push((id.clone(), -value));
+        }
+        if value > 0 {
+            creditors.push((id.clone(), value));
+        }
     }
-    if sum != 0 { return Err(MoneyError::Unbalanced); }
+    if sum != 0 {
+        return Err(MoneyError::Unbalanced);
+    }
     let order = |a: &(String, i64), b: &(String, i64)| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
     debtors.sort_by(order);
     creditors.sort_by(order);
@@ -106,11 +144,19 @@ pub fn settlement_plan(balances: &BTreeMap<String, i64>) -> Result<Vec<Transfer>
     let mut result = Vec::new();
     while d < debtors.len() && c < creditors.len() {
         let n = debtors[d].1.min(creditors[c].1);
-        result.push(Transfer { from: debtors[d].0.clone(), to: creditors[c].0.clone(), amount: n });
+        result.push(Transfer {
+            from: debtors[d].0.clone(),
+            to: creditors[c].0.clone(),
+            amount: n,
+        });
         debtors[d].1 -= n;
         creditors[c].1 -= n;
-        if debtors[d].1 == 0 { d += 1; }
-        if creditors[c].1 == 0 { c += 1; }
+        if debtors[d].1 == 0 {
+            d += 1;
+        }
+        if creditors[c].1 == 0 {
+            c += 1;
+        }
     }
     Ok(result)
 }
