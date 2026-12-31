@@ -26,5 +26,13 @@ jobs:
       - run: python3 expense-poc/fixtures/verify_arithmetic.py --tsv | diff - crates/expense-money/tests/allocation-vectors.tsv
       - run: node expense-poc/fixtures/generate_split_vectors.mjs | diff - crates/expense-money/tests/split-vectors.tsv
       - if: matrix.toolchain == '1.85.1'
-        run: rustup target add aarch64-linux-android --toolchain 1.85.1 && cargo +1.85.1 check --workspace --locked --target aarch64-linux-android
+        run: |
+          rustup target add aarch64-linux-android --toolchain 1.85.1
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          test -n "$NDK"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          test -x "$CC_aarch64_linux_android"
+          cargo +1.85.1 check --workspace --locked --target aarch64-linux-android
       - run: node expense-poc/fixtures/generate_signed_ledger_vector.mjs | diff - crates/expense-ledger/tests/signed-vector.tsv

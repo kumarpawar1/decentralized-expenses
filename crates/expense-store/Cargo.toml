@@ -1,0 +1,19 @@
+[package]
+name = "expense-store"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "Experimental authenticated encrypted SQLite ledger store"
+
+[dependencies]
+expense-ledger = { path = "../expense-ledger" }
+rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled", "limits"] }
+chacha20poly1305 = "=0.10.1"
+getrandom = "=0.2.17"
+sha2 = "=0.10.9"
+
+[dev-dependencies]
+expense-money = { path = "../expense-money" }
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std", "zeroize"] }
