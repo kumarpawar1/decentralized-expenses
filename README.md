@@ -14,10 +14,11 @@ An original open-source, local-first expense-sharing project for families, frien
 - Rust financial core: exact 64-bit minor units, five split methods, multiple payers, refunds, independent currency balances and wide settlement suggestions.
 - Experimental Rust signed ledger: authenticated fixed roster, causal expense revisions, explicit conflicts, bounded pending queue and binary envelope parser with authenticated ingest.
 - Signed settlement claims: recipient confirmation required before balances change; separate from expenses.
+- Experimental membership control plane: signed invitations, membership epochs, role changes, revocation rules and fork detection; financial-ledger integration pending.
 - Experimental encrypted SQLite journal: transactional local writes, authenticated replay, pending-event recovery and tamper detection.
 - Node/Python reference arithmetic and loopback Iroh experiments remain independent regression oracles.
 
-Neither the native application nor production-grade storage/key management, dynamic membership, group encryption or WAN sync are implemented yet.
+Neither the native application nor production-grade storage/key management, integrated dynamic membership, group encryption or WAN sync are implemented yet.
 
 ## Build and test the Rust core
 From the repository root with Rust 1.85.1 or later:
@@ -26,7 +27,7 @@ From the repository root with Rust 1.85.1 or later:
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`
 - `rustup target add aarch64-linux-android && cargo check -p expense-money -p expense-ledger --locked --target aarch64-linux-android` (pure Rust compile check; the SQLite crate additionally requires the Android NDK; see CI)
 
-See [financial core](docs/financial-core.md) and [signed ledger](docs/signed-ledger.md) and [encrypted local store](docs/local-store.md).
+See [financial core](docs/financial-core.md) and [signed ledger](docs/signed-ledger.md) and [encrypted local store](docs/local-store.md), and [membership control plane](docs/membership.md).
 
 ## Reproduce the baseline
 - `cd expense-poc && npm test` (Node 22+)
