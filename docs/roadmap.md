@@ -35,3 +35,11 @@ removal, historical rosters, fork quarantine and closing-epoch inventory
 commitment. Financial event authorization, validation and storage of sealed
 inventories, durable fork evidence, key recovery and group encryption remain
 separate integration gates. See [membership](membership.md).
+
+Phase 2 eighth slice: in-memory epoch-aware ledger, distinct signed wire
+format bound to membership head, validated closure inventory and causal
+replay, fail-closed missing-data/fork behavior, stale member rejection,
+historical balance preservation and immutable sealed expenses. Next:
+encrypted persistence of epoch/membership state and quarantine, correction
+and departed-member settlement policies, key rotation and transport.
+See [epoch-aware ledger](epoch-ledger.md).
