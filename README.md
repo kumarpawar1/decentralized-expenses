@@ -13,6 +13,7 @@ An original open-source, local-first expense-sharing project for families, frien
 ## Current implementation
 - Rust financial core: exact 64-bit minor units, five split methods, multiple payers, refunds, independent currency balances and wide settlement suggestions.
 - Experimental Rust signed ledger: authenticated fixed roster, causal expense revisions, explicit conflicts, bounded pending queue and binary envelope parser with authenticated ingest.
+- Signed settlement claims: recipient confirmation required before balances change; separate from expenses.
 - Experimental encrypted SQLite journal: transactional local writes, authenticated replay, pending-event recovery and tamper detection.
 - Node/Python reference arithmetic and loopback Iroh experiments remain independent regression oracles.
 

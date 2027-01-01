@@ -212,6 +212,8 @@ impl Event {
             1 => Kind::Edit,
             2 => Kind::Delete,
             3 => Kind::Resolve,
+            4 => Kind::ProposeSettlement,
+            5 => Kind::ConfirmSettlement,
             _ => return Err(LedgerError::InvalidWire),
         };
         let n = r.count(MAX_PARENTS)?;

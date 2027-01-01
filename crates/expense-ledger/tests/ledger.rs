@@ -380,6 +380,26 @@ fn node_and_rust_canonical_bytes_hash_and_signatures_match() {
     }
     let f = Fixture::new(1);
     let e = f.create(123);
+    let proposal = Event::sign(
+        EventBody::propose_settlement(
+            f.genesis.id,
+            [9; 32],
+            f.ids[1],
+            f.ids[0],
+            "EUR".into(),
+            123,
+            "synthetic payment".into(),
+        )
+        .unwrap(),
+        &f.keys[1],
+    )
+    .unwrap();
+    let confirmation = Event::sign(
+        EventBody::confirm_settlement(&proposal, f.ids[0]).unwrap(),
+        &f.keys[0],
+    )
+    .unwrap();
+    assert_eq!(include_str!("signed-vector.tsv").lines().count(), 4);
     for line in include_str!("signed-vector.tsv").lines() {
         let c: Vec<_> = line.split('\t').collect();
         let (id, signature, body) = if c[0] == "genesis" {
@@ -389,7 +409,17 @@ fn node_and_rust_canonical_bytes_hash_and_signatures_match() {
                 f.genesis.body.canonical_bytes().unwrap(),
             )
         } else {
-            (e.id, e.signature, e.body.canonical_bytes().unwrap())
+            let event = match c[0] {
+                "event" => &e,
+                "settlement-proposal" => &proposal,
+                "settlement-confirmation" => &confirmation,
+                _ => panic!("unexpected golden vector"),
+            };
+            (
+                event.id,
+                event.signature,
+                event.body.canonical_bytes().unwrap(),
+            )
         };
         assert_eq!(hex(&id), c[1]);
         assert_eq!(hex(&signature), c[2]);
