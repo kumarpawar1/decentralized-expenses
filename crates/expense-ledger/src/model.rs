@@ -20,6 +20,9 @@ pub enum LedgerError {
     InvalidWire,
     InvalidSignature,
     InvalidMembership,
+    MissingMembershipParent,
+    StaleMembership,
+    MembershipFork,
     Forbidden,
     InvalidParents,
     InvalidPayload,
@@ -54,7 +57,7 @@ pub fn member_id(key: &[u8; 32]) -> Id {
     hasher.update(key);
     hasher.finalize().into()
 }
-fn verify_key(key: &[u8; 32]) -> Result<VerifyingKey> {
+pub(crate) fn verify_key(key: &[u8; 32]) -> Result<VerifyingKey> {
     let key = VerifyingKey::from_bytes(key).map_err(|_| LedgerError::InvalidMembership)?;
     if key.is_weak() {
         return Err(LedgerError::InvalidMembership);
@@ -73,7 +76,7 @@ pub enum Role {
     Viewer,
 }
 impl Role {
-    fn code(self) -> u8 {
+    pub(crate) fn code(self) -> u8 {
         match self {
             Self::Admin => 0,
             Self::Member => 1,

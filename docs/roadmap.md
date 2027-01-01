@@ -28,3 +28,10 @@ recipient confirmation, separate history projection, exact per-currency
 balance updates, cross-language golden signatures, out-of-order delivery,
 replay and encrypted restart coverage. Correction/cancellation UX, version
 negotiation, membership and group encryption remain open.
+
+Phase 2 seventh slice: standalone signed membership control plane; owner
+serialized epochs, invitation/acceptance/commit signatures, role changes,
+removal, historical rosters, fork quarantine and closing-epoch inventory
+commitment. Financial event authorization, validation and storage of sealed
+inventories, durable fork evidence, key recovery and group encryption remain
+separate integration gates. See [membership](membership.md).
