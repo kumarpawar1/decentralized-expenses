@@ -23,9 +23,22 @@ pub struct SelectedExpense {
     pub conflict: bool,
     pub payload: Option<Expense>,
 }
+/// Immutable payment claim and optional recipient confirmation. A proposal
+/// without confirmation is visible but has no monetary effect.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SelectedSettlement {
+    pub proposal: Id,
+    pub confirmation: Option<Id>,
+    pub from: String,
+    pub to: String,
+    pub currency: String,
+    pub amount: i64,
+    pub note: String,
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Projection {
     pub expenses: Vec<SelectedExpense>,
+    pub settlements: Vec<SelectedSettlement>,
     pub balances: CurrencyBalances,
 }
 #[derive(Clone)]
@@ -84,9 +97,10 @@ impl Ledger {
         }
         // Reject known mismatched expense parents before buffering.
         if event.body.parents.iter().any(|p| {
-            self.events
-                .get(p)
-                .is_some_and(|parent| parent.body.expense != event.body.expense)
+            self.events.get(p).is_some_and(|parent| {
+                parent.body.expense != event.body.expense
+                    || parent.body.kind.is_settlement() != event.body.kind.is_settlement()
+            })
         }) {
             return Err(LedgerError::CrossExpense);
         }
@@ -123,8 +137,20 @@ impl Ledger {
     fn accept(&mut self, event: Event) -> Result<()> {
         for p in &event.body.parents {
             let parent = self.events.get(p).ok_or(LedgerError::InvalidParents)?;
-            if parent.body.expense != event.body.expense {
+            if parent.body.expense != event.body.expense
+                || parent.body.kind.is_settlement() != event.body.kind.is_settlement()
+            {
                 return Err(LedgerError::CrossExpense);
+            }
+        }
+        if event.body.kind == Kind::ConfirmSettlement {
+            let parent = &self.events[&event.body.parents[0]];
+            if parent.body.kind != Kind::ProposeSettlement {
+                return Err(LedgerError::InvalidParents);
+            }
+            let (_, recipient) = parent.body.settlement_parties()?;
+            if recipient != hex_id(&event.body.author) {
+                return Err(LedgerError::Forbidden);
             }
         }
         if event.body.kind == Kind::Resolve {
@@ -151,10 +177,11 @@ impl Ledger {
                 .filter(|(_, e)| {
                     e.body.parents.iter().any(|p| {
                         self.rejected.contains(p)
-                            || self
-                                .events
-                                .get(p)
-                                .is_some_and(|parent| parent.body.expense != e.body.expense)
+                            || self.events.get(p).is_some_and(|parent| {
+                                parent.body.expense != e.body.expense
+                                    || parent.body.kind.is_settlement()
+                                        != e.body.kind.is_settlement()
+                            })
                     }) || e.body.parents.iter().all(|p| self.events.contains_key(p))
                 })
                 .map(|(id, _)| *id)
@@ -179,8 +206,15 @@ impl Ledger {
     }
     pub fn projection(&self) -> Result<Projection> {
         let mut groups: BTreeMap<Id, Vec<&Event>> = BTreeMap::new();
+        let mut confirmations = BTreeMap::new();
         for event in self.events.values() {
-            groups.entry(event.body.expense).or_default().push(event);
+            match event.body.kind {
+                Kind::ConfirmSettlement => {
+                    confirmations.insert(event.body.parents[0], event.id);
+                }
+                Kind::ProposeSettlement => {}
+                _ => groups.entry(event.body.expense).or_default().push(event),
+            }
         }
         let mut expenses = Vec::new();
         let mut active = Vec::new();
@@ -233,8 +267,37 @@ impl Ledger {
                 payload,
             });
         }
+        let mut settlements = Vec::new();
+        for event in self
+            .events
+            .values()
+            .filter(|e| e.body.kind == Kind::ProposeSettlement)
+        {
+            let (from, to) = event.body.settlement_parties()?;
+            let payload = event
+                .body
+                .payload
+                .as_ref()
+                .ok_or(LedgerError::InvalidPayload)?;
+            let confirmation = confirmations.get(&event.id).copied();
+            if confirmation.is_some() {
+                // A payment credits its sender and debits its recipient;
+                // it is not shown as a shared expense in the projection.
+                active.push(payload.clone());
+            }
+            settlements.push(SelectedSettlement {
+                proposal: event.id,
+                confirmation,
+                from: from.into(),
+                to: to.into(),
+                currency: payload.currency.clone(),
+                amount: payload.amount,
+                note: payload.note.clone(),
+            });
+        }
         Ok(Projection {
             expenses,
+            settlements,
             balances: project_balances(&active, &self.roster)?,
         })
     }

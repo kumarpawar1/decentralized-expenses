@@ -175,14 +175,21 @@ pub enum Kind {
     Edit,
     Delete,
     Resolve,
+    ProposeSettlement,
+    ConfirmSettlement,
 }
 impl Kind {
+    pub(crate) fn is_settlement(self) -> bool {
+        matches!(self, Self::ProposeSettlement | Self::ConfirmSettlement)
+    }
     fn code(self) -> u8 {
         match self {
             Self::Create => 0,
             Self::Edit => 1,
             Self::Delete => 2,
             Self::Resolve => 3,
+            Self::ProposeSettlement => 4,
+            Self::ConfirmSettlement => 5,
         }
     }
 }
@@ -223,6 +230,80 @@ fn allocation(out: &mut Vec<u8>, map: &expense_money::Allocation) -> Result<()> 
     Ok(())
 }
 impl EventBody {
+    /// Record a claim that the sender paid the recipient outside the app.
+    /// The caller must generate a fresh random nonce for each distinct payment.
+    /// A signed proposal alone has no effect on balances.
+    pub fn propose_settlement(
+        group: Id,
+        nonce: Id,
+        from: Id,
+        to: Id,
+        currency: String,
+        amount: i64,
+        note: String,
+    ) -> Result<Self> {
+        let body = Self {
+            group,
+            epoch: 0,
+            author: from,
+            expense: nonce,
+            kind: Kind::ProposeSettlement,
+            parents: vec![],
+            payload: Some(Expense {
+                currency,
+                amount,
+                note,
+                paid: [(hex_id(&from), amount)].into(),
+                shares: [(hex_id(&to), amount)].into(),
+            }),
+        };
+        body.canonical_bytes()?;
+        Ok(body)
+    }
+
+    /// The recipient signs this exact proposal ID after independently
+    /// checking that payment was received. Ledger authentication remains required.
+    pub fn confirm_settlement(proposal: &Event, recipient: Id) -> Result<Self> {
+        let (_, to) = proposal.body.settlement_parties()?;
+        if to != hex_id(&recipient) {
+            return Err(LedgerError::Forbidden);
+        }
+        Ok(Self {
+            group: proposal.body.group,
+            epoch: proposal.body.epoch,
+            author: recipient,
+            expense: proposal.body.expense,
+            kind: Kind::ConfirmSettlement,
+            parents: vec![proposal.id],
+            payload: None,
+        })
+    }
+
+    pub(crate) fn settlement_parties(&self) -> Result<(&str, &str)> {
+        if self.kind != Kind::ProposeSettlement {
+            return Err(LedgerError::InvalidPayload);
+        }
+        let p = self.payload.as_ref().ok_or(LedgerError::InvalidPayload)?;
+        let (from, paid) = p
+            .paid
+            .first_key_value()
+            .ok_or(LedgerError::InvalidPayload)?;
+        let (to, share) = p
+            .shares
+            .first_key_value()
+            .ok_or(LedgerError::InvalidPayload)?;
+        if p.amount <= 0
+            || p.paid.len() != 1
+            || p.shares.len() != 1
+            || *paid != p.amount
+            || *share != p.amount
+            || from == to
+            || *from != hex_id(&self.author)
+        {
+            return Err(LedgerError::InvalidPayload);
+        }
+        Ok((from, to))
+    }
     fn validate_shape(&self) -> Result<()> {
         if self.epoch != 0 {
             return Err(LedgerError::InvalidEpoch);
@@ -236,6 +317,8 @@ impl EventBody {
         match (self.kind, self.parents.len(), self.payload.is_some()) {
             (Kind::Create, 0, true) | (Kind::Edit, 1, true) | (Kind::Delete, 1, false) => Ok(()),
             (Kind::Resolve, n, _) if n >= 2 => Ok(()),
+            (Kind::ProposeSettlement, 0, true) => self.settlement_parties().map(|_| ()),
+            (Kind::ConfirmSettlement, 1, false) => Ok(()),
             _ => Err(LedgerError::InvalidParents),
         }
     }
@@ -299,6 +382,17 @@ impl Event {
         verify_signature(&member.key, &bytes, &self.signature)?;
         if let Some(payload) = &self.body.payload {
             payload.validate(roster)?;
+        }
+        if self.body.kind == Kind::ProposeSettlement {
+            let (_, to) = self.body.settlement_parties()?;
+            if !g
+                .body
+                .roster
+                .iter()
+                .any(|(id, member)| hex_id(id) == to && member.role != Role::Viewer)
+            {
+                return Err(LedgerError::Forbidden);
+            }
         }
         Ok(())
     }

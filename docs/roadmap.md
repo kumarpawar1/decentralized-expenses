@@ -22,3 +22,9 @@ head, atomic acceptance and deterministic replay of signed arrivals, including
 pending events. Caller-supplied key and independent group pin; no production
 Android Keystore wrapping, backup, rollback-proof trusted checkpoint, migration,
 durable outbox, group E2EE or runtime FFI yet. See [local store](local-store.md).
+
+Phase 2 sixth slice: immutable two-party signed settlement proposal and
+recipient confirmation, separate history projection, exact per-currency
+balance updates, cross-language golden signatures, out-of-order delivery,
+replay and encrypted restart coverage. Correction/cancellation UX, version
+negotiation, membership and group encryption remain open.

@@ -338,3 +338,48 @@ fn abrupt_process_exit_preserves_committed_and_rolls_back_uncommitted() {
     run(true);
     assert_eq!(f.open(&t).ledger().unwrap().inventory(), expected);
 }
+
+#[test]
+fn settlement_confirmation_recovers_and_credits_exactly_once() {
+    let t = Temp::new();
+    let f = Fixture::new();
+    let mut store = f.create(&t);
+    let expense = f.event(None, 1000, 4);
+    ingest(&mut store, &expense);
+    let payer = SigningKey::from_bytes(&[2; 32]);
+    let proposal = Event::sign(
+        EventBody::propose_settlement(
+            f.genesis.id,
+            [9; 32],
+            f.member,
+            f.genesis.body.owner,
+            "EUR".into(),
+            600,
+            "synthetic transfer".into(),
+        )
+        .unwrap(),
+        &payer,
+    )
+    .unwrap();
+    let confirm = Event::sign(
+        EventBody::confirm_settlement(&proposal, f.genesis.body.owner).unwrap(),
+        &f.key,
+    )
+    .unwrap();
+    assert_eq!(ingest(&mut store, &confirm).status, Status::Pending);
+    drop(store);
+    let mut store = f.open(&t);
+    assert_eq!(store.ledger().unwrap().pending_count(), 1);
+    assert_eq!(
+        store.ledger().unwrap().projection().unwrap().balances["EUR"][&hex_id(&f.member)],
+        -1000
+    );
+    ingest(&mut store, &proposal);
+    let expected = store.ledger().unwrap().projection().unwrap();
+    assert_eq!(expected.balances["EUR"][&hex_id(&f.member)], -400);
+    drop(store);
+    let mut store = f.open(&t);
+    assert_eq!(store.ledger().unwrap().projection().unwrap(), expected);
+    assert_eq!(ingest(&mut store, &confirm).status, Status::Duplicate);
+    assert_eq!(count(&t), 3);
+}

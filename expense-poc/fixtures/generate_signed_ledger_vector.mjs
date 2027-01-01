@@ -17,6 +17,8 @@ const genesis=Buffer.concat([bytes('decentralized-expenses/genesis/v1\0'),Buffer
 const group=hash(genesis);
 const allocation=(key,n)=>Buffer.concat([u16(1),string(key.id.toString('hex')),i64(n)]);
 const event=Buffer.concat([bytes('decentralized-expenses/event/v1\0'),group,i64(0),keys[0].id,Buffer.alloc(32,7),Buffer.from([0]),u16(0),Buffer.from([1]),string('EUR'),i64(123),string('synthetic'),allocation(keys[0],123),allocation(keys[1],123)]);
-for(const [kind,body] of [['genesis',genesis],['event',event]]){
- console.log([kind,hash(body).toString('hex'),sign(null,body,keys[0].priv).toString('hex'),body.toString('hex')].join('\t'));
+const proposal=Buffer.concat([bytes('decentralized-expenses/event/v1\0'),group,i64(0),keys[1].id,Buffer.alloc(32,9),Buffer.from([4]),u16(0),Buffer.from([1]),string('EUR'),i64(123),string('synthetic payment'),allocation(keys[1],123),allocation(keys[0],123)]);
+const confirmation=Buffer.concat([bytes('decentralized-expenses/event/v1\0'),group,i64(0),keys[0].id,Buffer.alloc(32,9),Buffer.from([5]),u16(1),hash(proposal),Buffer.from([0])]);
+for(const [kind,body,signer] of [['genesis',genesis,keys[0]],['event',event,keys[0]],['settlement-proposal',proposal,keys[1]],['settlement-confirmation',confirmation,keys[0]]]){
+ console.log([kind,hash(body).toString('hex'),sign(null,body,signer.priv).toString('hex'),body.toString('hex')].join('\t'));
 }
