@@ -1,8 +1,7 @@
 # Experimental membership control plane
 
 The Rust `expense-ledger::MembershipHistory` is a separately testable
-prototype of signed group-administration history. It is not yet attached to
-the financial ledger or SQLite journal. Do not use it to authorize actual
+prototype of signed group-administration history. A separate in-memory epoch-aware financial adapter now integrates it; see [epoch-aware ledger](epoch-ledger.md). It is not yet attached to the SQLite journal. Do not use it to authorize actual
 expense synchronization or claim encryption/key revocation.
 
 ## Trust assumptions and transitions
@@ -67,8 +66,8 @@ against financial events or make the inventory available.
 
 ## Integration gates
 
-The financial ledger currently still rejects nonzero epochs and uses the
-genesis roster. The next step is a fail-closed epoch-aware ledger: event
+The legacy financial ledger still rejects nonzero epochs and uses the
+genesis roster. A separate experimental epoch-aware ledger now implements the first fail-closed integration: event
 signatures must bind the membership head; closing epochs admit **only**
 events in the owner-signed, validated and causally closed inventory, even
 if an offline writer had signed a legitimate unsynchronized event earlier.

@@ -64,6 +64,12 @@ impl Ledger {
     pub fn inventory(&self) -> Vec<Id> {
         self.events.keys().copied().collect()
     }
+    pub(crate) fn contains_event(&self, id: &Id) -> bool {
+        self.events.contains_key(id)
+    }
+    pub(crate) fn set_projection_roster(&mut self, roster: BTreeSet<String>) {
+        self.roster = roster;
+    }
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }
@@ -77,6 +83,10 @@ impl Ledger {
     }
     pub fn ingest(&mut self, event: Event) -> Result<IngestReport> {
         event.validate(&self.genesis, &self.roster)?;
+        self.ingest_authenticated(event)
+    }
+    // Only the epoch-aware adapter can use this after independent validation.
+    pub(crate) fn ingest_authenticated(&mut self, event: Event) -> Result<IngestReport> {
         let id = event.id;
         let mut report = IngestReport {
             status: Status::Accepted,

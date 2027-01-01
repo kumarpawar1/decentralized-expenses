@@ -23,6 +23,8 @@ pub enum LedgerError {
     MissingMembershipParent,
     StaleMembership,
     MembershipFork,
+    UnfinalizedEpoch,
+    SealedExpense,
     Forbidden,
     InvalidParents,
     InvalidPayload,
@@ -308,9 +310,6 @@ impl EventBody {
         Ok((from, to))
     }
     fn validate_shape(&self) -> Result<()> {
-        if self.epoch != 0 {
-            return Err(LedgerError::InvalidEpoch);
-        }
         if self.expense == [0; 32] {
             return Err(LedgerError::InvalidId);
         }
@@ -326,6 +325,15 @@ impl EventBody {
         }
     }
     pub fn canonical_bytes(&self) -> Result<Vec<u8>> {
+        if self.epoch != 0 {
+            return Err(LedgerError::InvalidEpoch);
+        }
+        self.canonical_epoch_bytes()
+    }
+    pub(crate) fn canonical_epoch_bytes(&self) -> Result<Vec<u8>> {
+        if self.epoch > crate::MAX_MEMBERSHIP_COMMITS as u64 {
+            return Err(LedgerError::InvalidEpoch);
+        }
         self.validate_shape()?;
         let mut out = b"decentralized-expenses/event/v1\0".to_vec();
         out.extend(self.group);

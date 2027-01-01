@@ -75,7 +75,7 @@ impl<'a> Reader<'a> {
         }
     }
 }
-fn envelope(body: Vec<u8>, id: Id, signature: [u8; 64], max: usize) -> Result<Vec<u8>> {
+pub(crate) fn envelope(body: Vec<u8>, id: Id, signature: [u8; 64], max: usize) -> Result<Vec<u8>> {
     if body.len() > max {
         return Err(LedgerError::ResourceLimit);
     }
@@ -89,7 +89,7 @@ fn envelope(body: Vec<u8>, id: Id, signature: [u8; 64], max: usize) -> Result<Ve
     out.extend(signature);
     Ok(out)
 }
-fn parse_envelope(bytes: &[u8], max: usize) -> Result<(&[u8], Id, [u8; 64])> {
+pub(crate) fn parse_envelope(bytes: &[u8], max: usize) -> Result<(&[u8], Id, [u8; 64])> {
     if bytes.len() > max + OVERHEAD {
         return Err(LedgerError::ResourceLimit);
     }
@@ -201,47 +201,7 @@ impl Event {
     /// validation must be performed by the receiving ledger before acceptance.
     pub fn from_wire(bytes: &[u8]) -> Result<Self> {
         let (original, id, signature) = parse_envelope(bytes, MAX_EVENT_BYTES)?;
-        let mut r = Reader::new(original);
-        r.domain(EVENT_DOMAIN)?;
-        let group = r.array()?;
-        let epoch = r.u64()?;
-        let author = r.array()?;
-        let expense = r.array()?;
-        let kind = match r.byte()? {
-            0 => Kind::Create,
-            1 => Kind::Edit,
-            2 => Kind::Delete,
-            3 => Kind::Resolve,
-            4 => Kind::ProposeSettlement,
-            5 => Kind::ConfirmSettlement,
-            _ => return Err(LedgerError::InvalidWire),
-        };
-        let n = r.count(MAX_PARENTS)?;
-        let mut parents = Vec::with_capacity(n);
-        for _ in 0..n {
-            parents.push(r.array()?);
-        }
-        let payload = match r.byte()? {
-            0 => None,
-            1 => Some(Expense {
-                currency: r.string(3)?,
-                amount: r.i64()?,
-                note: r.string(1024)?,
-                paid: allocation(&mut r)?,
-                shares: allocation(&mut r)?,
-            }),
-            _ => return Err(LedgerError::InvalidWire),
-        };
-        r.finish()?;
-        let body = EventBody {
-            group,
-            epoch,
-            author,
-            expense,
-            kind,
-            parents,
-            payload,
-        };
+        let body = decode_event_body(original)?;
         if body.canonical_bytes()? != original {
             return Err(LedgerError::InvalidWire);
         }
@@ -251,6 +211,50 @@ impl Event {
             signature,
         })
     }
+}
+pub(crate) fn decode_event_body(original: &[u8]) -> Result<EventBody> {
+    let mut r = Reader::new(original);
+    r.domain(EVENT_DOMAIN)?;
+    let group = r.array()?;
+    let epoch = r.u64()?;
+    let author = r.array()?;
+    let expense = r.array()?;
+    let kind = match r.byte()? {
+        0 => Kind::Create,
+        1 => Kind::Edit,
+        2 => Kind::Delete,
+        3 => Kind::Resolve,
+        4 => Kind::ProposeSettlement,
+        5 => Kind::ConfirmSettlement,
+        _ => return Err(LedgerError::InvalidWire),
+    };
+    let n = r.count(MAX_PARENTS)?;
+    let mut parents = Vec::with_capacity(n);
+    for _ in 0..n {
+        parents.push(r.array()?);
+    }
+    let payload = match r.byte()? {
+        0 => None,
+        1 => Some(Expense {
+            currency: r.string(3)?,
+            amount: r.i64()?,
+            note: r.string(1024)?,
+            paid: allocation(&mut r)?,
+            shares: allocation(&mut r)?,
+        }),
+        _ => return Err(LedgerError::InvalidWire),
+    };
+    r.finish()?;
+    let body = EventBody {
+        group,
+        epoch,
+        author,
+        expense,
+        kind,
+        parents,
+        payload,
+    };
+    Ok(body)
 }
 impl Ledger {
     pub fn from_genesis_wire(bytes: &[u8], pinned: Id) -> Result<Self> {
