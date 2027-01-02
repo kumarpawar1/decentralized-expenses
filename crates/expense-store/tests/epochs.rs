@@ -454,3 +454,270 @@ fn former_member_settlement_replays_pending_receipt_after_restart() {
         1
     );
 }
+
+#[test]
+fn outbox_retries_in_causal_order_and_receipts_survive_both_restarts() {
+    let a_dir = Temp::new();
+    let b_dir = Temp::new();
+    let f = Fixture::new();
+    let sender = f.genesis.body.owner;
+    let receiver = SigningKey::from_bytes(&[2; 32]);
+    let mut a = f.create(&a_dir);
+    let mut b = f.create(&b_dir);
+    let parent = f.event(10, None);
+    let child = f.event(10, Some(parent.id));
+    assert_eq!(ingest(&mut a, &child).status, Status::Pending);
+    assert!(a.outbox(sender, f.member, 10).unwrap().is_empty());
+    assert!(a.delivery_body(sender, f.member, child.id).is_err());
+    ingest(&mut a, &parent);
+    drop(a);
+    let mut a = f.open(&a_dir);
+    let batch = a.outbox(sender, f.member, 10).unwrap();
+    assert_eq!(
+        batch.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![parent.id, child.id]
+    );
+    assert_eq!(batch, a.outbox(sender, f.member, 10).unwrap());
+    assert_eq!(a.outbox(sender, f.member, 1).unwrap().len(), 1);
+    assert_eq!(a.outbox(sender, f.member, 0).unwrap().len(), 0);
+
+    // Loss of delivery/receipt: receiving the child first is not an ACK.
+    assert_eq!(
+        b.ingest_wire(&batch[1].wire).unwrap().status,
+        Status::Pending
+    );
+    assert!(b.delivery_body(sender, f.member, child.id).is_err());
+    drop(b);
+    let mut b = f.open(&b_dir);
+    b.ingest_wire(&batch[0].wire).unwrap();
+    let receipt = DeliveryReceipt::sign(
+        b.delivery_body(sender, f.member, parent.id).unwrap(),
+        &receiver,
+    )
+    .unwrap();
+    let wire = receipt.to_wire().unwrap();
+    assert!(a.record_delivery_receipt(&wire).unwrap());
+    assert!(!a.record_delivery_receipt(&wire).unwrap());
+    drop(a);
+    let mut a = f.open(&a_dir);
+    assert_eq!(a.outbox(sender, f.member, 10).unwrap()[0].id, child.id);
+    // Opposite direction is independent.
+    assert_eq!(a.outbox(f.member, sender, 10).unwrap().len(), 2);
+    drop(b);
+    let mut b = f.open(&b_dir);
+    let receipt = DeliveryReceipt::sign(
+        b.delivery_body(sender, f.member, child.id).unwrap(),
+        &receiver,
+    )
+    .unwrap();
+    assert!(a
+        .record_delivery_receipt(&receipt.to_wire().unwrap())
+        .unwrap());
+    assert!(a.outbox(sender, f.member, 10).unwrap().is_empty());
+    assert_eq!(
+        a.ledger().unwrap().projection().unwrap(),
+        b.ledger().unwrap().projection().unwrap()
+    );
+    assert_eq!(a_dir.count(), 4);
+}
+
+#[test]
+fn receipt_rejects_bad_signatures_scope_and_unaccepted_events() {
+    let t = Temp::new();
+    let f = Fixture::new();
+    let sender = f.genesis.body.owner;
+    let receiver = SigningKey::from_bytes(&[2; 32]);
+    let mut s = f.create(&t);
+    let event = f.event(1, None);
+    ingest(&mut s, &event);
+    let b = s.delivery_body(sender, f.member, event.id).unwrap();
+    let r = DeliveryReceipt::sign(b.clone(), &receiver).unwrap();
+    let wire = r.to_wire().unwrap();
+    assert_eq!(DeliveryReceipt::from_wire(&wire).unwrap(), r);
+    for n in 0..wire.len() {
+        assert!(DeliveryReceipt::from_wire(&wire[..n]).is_err());
+    }
+    let mut extra = wire.clone();
+    extra.push(0);
+    assert!(DeliveryReceipt::from_wire(&extra).is_err());
+    assert!(DeliveryReceipt::sign(b.clone(), &f.owner).is_err());
+    let mut bad = wire.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        s.record_delivery_receipt(&bad),
+        Err(StoreError::Ledger(LedgerError::InvalidSignature))
+    ));
+    let mut bad = b.clone();
+    bad.group = [9; 32];
+    assert!(matches!(
+        s.record_delivery_receipt(
+            &DeliveryReceipt::sign(bad, &receiver)
+                .unwrap()
+                .to_wire()
+                .unwrap()
+        ),
+        Err(StoreError::Ledger(LedgerError::WrongGroup))
+    ));
+    let mut bad = b.clone();
+    bad.membership_head = [9; 32];
+    assert!(matches!(
+        s.record_delivery_receipt(
+            &DeliveryReceipt::sign(bad, &receiver)
+                .unwrap()
+                .to_wire()
+                .unwrap()
+        ),
+        Err(StoreError::Ledger(LedgerError::StaleMembership))
+    ));
+    let mut bad = b.clone();
+    bad.sender = [9; 32];
+    assert!(s
+        .record_delivery_receipt(
+            &DeliveryReceipt::sign(bad, &receiver)
+                .unwrap()
+                .to_wire()
+                .unwrap()
+        )
+        .is_err());
+    let mut bad = b;
+    bad.event = [9; 32];
+    assert!(s
+        .record_delivery_receipt(
+            &DeliveryReceipt::sign(bad, &receiver)
+                .unwrap()
+                .to_wire()
+                .unwrap()
+        )
+        .is_err());
+    assert_eq!(t.count(), 1);
+    assert_eq!(s.outbox(sender, f.member, 99).unwrap().len(), 1);
+}
+
+#[test]
+fn outbox_freezes_at_membership_change_and_does_not_send_quarantine() {
+    let t = Temp::new();
+    let f = Fixture::new();
+    let sender = f.genesis.body.owner;
+    let receiver = SigningKey::from_bytes(&[2; 32]);
+    let mut s = f.create(&t);
+    let included = f.event(1, None);
+    let omitted = f.event(2, None);
+    ingest(&mut s, &included);
+    ingest(&mut s, &omitted);
+    let r = DeliveryReceipt::sign(
+        s.delivery_body(sender, f.member, included.id).unwrap(),
+        &receiver,
+    )
+    .unwrap();
+    s.record_delivery_receipt(&r.to_wire().unwrap()).unwrap();
+    let change = f.viewer(std::slice::from_ref(&included));
+    membership(&mut s, &change);
+    assert!(matches!(
+        s.outbox(sender, f.member, 10),
+        Err(StoreError::Ledger(LedgerError::UnfinalizedEpoch))
+    ));
+    drop(s);
+    let mut s = f.open(&t);
+    assert!(s.outbox(sender, f.member, 10).is_err());
+    s.finalize(change.id, std::slice::from_ref(&included))
+        .unwrap();
+    assert!(s.outbox(sender, f.member, 10).unwrap().is_empty());
+    assert!(s.quarantine().unwrap().contains_key(&omitted.id));
+    assert!(matches!(
+        s.record_delivery_receipt(&r.to_wire().unwrap()),
+        Err(StoreError::Ledger(LedgerError::StaleMembership))
+    ));
+    let mut body = f.event(3, None).body;
+    body.epoch = 1;
+    let fresh = EpochEvent::sign(change.id, body, &f.owner).unwrap();
+    ingest(&mut s, &fresh);
+    assert_eq!(s.outbox(sender, f.member, 10).unwrap()[0].id, fresh.id);
+    // Current viewers can receive and acknowledge, even though they cannot edit.
+    let r2 = DeliveryReceipt::sign(
+        s.delivery_body(sender, f.member, fresh.id).unwrap(),
+        &receiver,
+    )
+    .unwrap();
+    s.record_delivery_receipt(&r2.to_wire().unwrap()).unwrap();
+    let remove = f.change(
+        change.id,
+        1,
+        std::slice::from_ref(&fresh),
+        MembershipAction::Remove { member: f.member },
+    );
+    membership(&mut s, &remove);
+    s.finalize(remove.id, &[fresh]).unwrap();
+    drop(s);
+    let mut s = f.open(&t);
+    assert!(s.outbox(sender, f.member, 10).is_err());
+    assert!(s.record_delivery_receipt(&r2.to_wire().unwrap()).is_err());
+}
+
+#[test]
+fn outbox_receipt_disk_failure_and_stale_handle_do_not_lose_delivery() {
+    let t = Temp::new();
+    let f = Fixture::new();
+    let sender = f.genesis.body.owner;
+    let receiver = SigningKey::from_bytes(&[2; 32]);
+    let mut s = f.create(&t);
+    let e = f.event(1, None);
+    ingest(&mut s, &e);
+    let r =
+        DeliveryReceipt::sign(s.delivery_body(sender, f.member, e.id).unwrap(), &receiver).unwrap();
+    let db = Connection::open(t.db()).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_ack BEFORE UPDATE ON metadata BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;").unwrap();
+    assert!(s.record_delivery_receipt(&r.to_wire().unwrap()).is_err());
+    assert_eq!(t.count(), 1);
+    assert_eq!(s.outbox(sender, f.member, 10).unwrap().len(), 1);
+    db.execute_batch("DROP TRIGGER fail_ack").unwrap();
+    let mut stale = f.open(&t);
+    assert!(s.record_delivery_receipt(&r.to_wire().unwrap()).unwrap());
+    assert!(matches!(
+        stale.outbox(sender, f.member, 10),
+        Err(StoreError::StaleWriter)
+    ));
+    assert!(matches!(stale.ledger(), Err(StoreError::ReopenRequired)));
+    assert!(f.open(&t).outbox(sender, f.member, 10).unwrap().is_empty());
+}
+
+#[test]
+fn rejected_pending_events_are_not_forwarded_or_acknowledged() {
+    let t = Temp::new();
+    let f = Fixture::new();
+    let mut s = f.create(&t);
+    let root = f.event(1, None);
+    let invalid = f.event(2, Some(root.id));
+    assert_eq!(ingest(&mut s, &invalid).status, Status::Pending);
+    assert_eq!(ingest(&mut s, &root).rejected, vec![invalid.id]);
+    assert_eq!(
+        s.outbox(f.genesis.body.owner, f.member, 10).unwrap()[0].id,
+        root.id
+    );
+    assert!(s
+        .delivery_body(f.genesis.body.owner, f.member, invalid.id)
+        .is_err());
+    drop(s);
+    let mut s = f.open(&t);
+    assert_eq!(
+        s.outbox(f.genesis.body.owner, f.member, 10).unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn outbox_count_cap_is_enforced_even_for_unbounded_request() {
+    let t = Temp::new();
+    let f = Fixture::new();
+    let mut s = f.create(&t);
+    for n in 1..=expense_store::MAX_OUTBOX_EVENTS + 1 {
+        let mut body = f.event(1, None).body;
+        body.expense[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        let e = EpochEvent::sign(f.genesis.id, body, &f.owner).unwrap();
+        ingest(&mut s, &e);
+    }
+    let batch = s
+        .outbox(f.genesis.body.owner, f.member, usize::MAX)
+        .unwrap();
+    assert_eq!(batch.len(), expense_store::MAX_OUTBOX_EVENTS);
+    assert!(batch.iter().map(|e| e.wire.len()).sum::<usize>() <= expense_store::MAX_OUTBOX_BYTES);
+}
