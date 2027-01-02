@@ -2,7 +2,10 @@
 use ed25519_dalek::SigningKey;
 use expense_ledger::*;
 use expense_money::{Allocation, Expense};
-use expense_network::{push_once, receive_once, NetworkError, PeerPin, ALPN};
+use expense_network::{
+    pull_next_closure, push_batch, push_once, receive_once, serve_sync, NetworkError, PeerPin,
+    Served, ALPN, MAX_BATCH_EVENTS, SYNC_ALPN,
+};
 use expense_store::EpochStore;
 use iroh::{
     endpoint::{presets, Connection},
@@ -78,19 +81,22 @@ async fn endpoint() -> Endpoint {
         .clear_ip_transports()
         .bind_addr("127.0.0.1:0")
         .unwrap()
-        .alpns(vec![ALPN.to_vec()])
+        .alpns(vec![ALPN.to_vec(), SYNC_ALPN.to_vec()])
         .bind()
         .await
         .unwrap()
 }
 async fn pair(a: &Endpoint, b: &Endpoint) -> (Connection, Connection) {
+    pair_for(a, b, ALPN).await
+}
+async fn pair_for(a: &Endpoint, b: &Endpoint, alpn: &[u8]) -> (Connection, Connection) {
     let addr = b
         .bound_sockets()
         .into_iter()
         .find(|x| x.ip().is_loopback())
         .unwrap();
     let target = EndpointAddr::new(b.id()).with_ip_addr(addr);
-    let (left, right) = tokio::join!(a.connect(target, ALPN), async {
+    let (left, right) = tokio::join!(a.connect(target, alpn), async {
         b.accept().await.unwrap().await.unwrap()
     });
     let left = left.unwrap();
@@ -259,5 +265,468 @@ async fn authenticated_oversized_frame_fails_before_store_mutation() {
         f.a.ledger().unwrap().projection().unwrap(),
         f.b.ledger().unwrap().projection().unwrap()
     );
+    tokio::join!(a.close(), b.close());
+}
+
+fn append(f: &mut Fixture, head: Id, epoch: u64, expense: Id, parent: Option<Id>) -> EpochEvent {
+    let a = member_id(&f.owner.verifying_key().to_bytes());
+    let b = member_id(&f.member.verifying_key().to_bytes());
+    let event = EpochEvent::sign(
+        head,
+        EventBody {
+            group: f.group,
+            epoch,
+            author: a,
+            expense,
+            kind: if parent.is_some() {
+                Kind::Edit
+            } else {
+                Kind::Create
+            },
+            parents: parent.into_iter().collect(),
+            payload: Some(Expense {
+                amount: 180,
+                currency: "EUR".into(),
+                note: "synthetic batch".into(),
+                paid: Allocation::from([(hex_id(&a), 180)]),
+                shares: Allocation::from([(hex_id(&b), 180)]),
+            }),
+        },
+        &f.owner,
+    )
+    .unwrap();
+    f.a.ingest_wire(&event.to_wire().unwrap()).unwrap();
+    event
+}
+
+fn queued(f: &mut Fixture) -> Vec<expense_store::QueuedEvent> {
+    f.a.outbox(
+        member_id(&f.owner.verifying_key().to_bytes()),
+        member_id(&f.member.verifying_key().to_bytes()),
+        MAX_BATCH_EVENTS,
+    )
+    .unwrap()
+}
+
+async fn batch_pair(f: &mut Fixture, a: &Endpoint, b: &Endpoint) -> Vec<Id> {
+    let (left, right) = pair_for(a, b, SYNC_ALPN).await;
+    let (sent, received) = tokio::join!(
+        push_batch(&left, &mut f.a, &f.owner, pin(b, &f.member)),
+        serve_sync(&right, &mut f.b, &f.member, pin(a, &f.owner)),
+    );
+    let sent = sent.unwrap();
+    assert_eq!(received.unwrap(), Served::Batch(sent.clone()));
+    left.close(0u32.into(), b"done");
+    sent
+}
+
+#[tokio::test]
+async fn v2_bounded_batch_causal_order_and_restart() {
+    let mut f = Fixture::new();
+    let (a, b) = tokio::join!(endpoint(), endpoint());
+    let group = f.group;
+    let parent = f.event;
+    let edit = append(&mut f, group, 0, [9; 32], Some(parent));
+    // Total 34 events, exceeding one batch's 32-event limit.
+    for n in 10..42 {
+        append(&mut f, group, 0, [n; 32], None);
+    }
+    let first = batch_pair(&mut f, &a, &b).await;
+    assert_eq!(first.len(), MAX_BATCH_EVENTS);
+    assert_eq!(&first[..2], &[parent, edit.id]);
+    // Replace both opened stores with persisted journal replays.
+    f.a = EpochStore::open(&f._dir.path().join("a.db"), &[41; 32], group).unwrap();
+    f.b = EpochStore::open(&f._dir.path().join("b.db"), &[42; 32], group).unwrap();
+    let last = batch_pair(&mut f, &a, &b).await;
+    assert_eq!(last.len(), 2);
+    assert!(batch_pair(&mut f, &a, &b).await.is_empty());
+    assert_eq!(
+        f.a.ledger().unwrap().projection().unwrap(),
+        f.b.ledger().unwrap().projection().unwrap()
+    );
+    tokio::join!(a.close(), b.close());
+}
+
+// Manual authenticated client to exercise actual QUIC disconnects and
+// malformed requests instead of adding fault injection to production APIs.
+async fn raw_client(
+    conn: &Connection,
+    store: &mut EpochStore,
+    owner: &SigningKey,
+    member: &SigningKey,
+) -> (iroh::endpoint::SendStream, iroh::endpoint::RecvStream) {
+    let mut binding = [0; 32];
+    conn.export_keying_material(
+        &mut binding,
+        b"EXPORTER-decentralized-expenses-peer-v1",
+        SYNC_ALPN,
+    )
+    .unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let h = store
+        .begin_peer(
+            member_id(&owner.verifying_key().to_bytes()),
+            member_id(&member.verifying_key().to_bytes()),
+            PeerRole::Initiator,
+            binding,
+        )
+        .unwrap();
+    send.write_all(&h.hello_wire().unwrap()).await.unwrap();
+    let mut hello = [0; PEER_HELLO_BYTES];
+    recv.read_exact(&mut hello).await.unwrap();
+    let p = h.prove(&hello, owner).unwrap();
+    send.write_all(p.proof_wire()).await.unwrap();
+    let mut proof = [0; PEER_PROOF_BYTES];
+    recv.read_exact(&mut proof).await.unwrap();
+    store.finish_peer(p, &proof, binding).unwrap();
+    (send, recv)
+}
+
+#[tokio::test]
+async fn v2_disconnect_after_receiver_commit_retries_without_double_counting() {
+    let mut f = Fixture::new();
+    let (a, b) = tokio::join!(endpoint(), endpoint());
+    let group = f.group;
+    append(&mut f, group, 0, [10; 32], None);
+    let events = queued(&mut f);
+    let (left, right) = pair_for(&a, &b, SYNC_ALPN).await;
+    let interrupted = async {
+        let (mut send, mut recv) = raw_client(&left, &mut f.a, &f.owner, &f.member).await;
+        send.write_all(&[1]).await.unwrap();
+        send.write_all(&(events.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        for e in &events {
+            send.write_all(&(e.wire.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            send.write_all(&e.wire).await.unwrap();
+        }
+        send.finish().unwrap();
+        let mut count = [0; 4];
+        recv.read_exact(&mut count).await.unwrap();
+        assert_eq!(u32::from_be_bytes(count), 2);
+        // Receiver has committed both, but sender consumes no signed receipt.
+        left.close(9u32.into(), b"synthetic disconnect");
+    };
+    let (_, _) = tokio::join!(
+        interrupted,
+        serve_sync(&right, &mut f.b, &f.member, pin(&a, &f.owner))
+    );
+    assert_eq!(
+        f.a.ledger().unwrap().projection().unwrap(),
+        f.b.ledger().unwrap().projection().unwrap()
+    );
+    f.a = EpochStore::open(&f._dir.path().join("a.db"), &[41; 32], group).unwrap();
+    f.b = EpochStore::open(&f._dir.path().join("b.db"), &[42; 32], group).unwrap();
+    assert_eq!(queued(&mut f).len(), 2);
+    assert_eq!(batch_pair(&mut f, &a, &b).await.len(), 2);
+    assert!(batch_pair(&mut f, &a, &b).await.is_empty());
+    assert_eq!(
+        f.a.ledger().unwrap().projection().unwrap(),
+        f.b.ledger().unwrap().projection().unwrap()
+    );
+    tokio::join!(a.close(), b.close());
+}
+
+#[tokio::test]
+async fn v2_malformed_and_truncated_batches_do_not_mutate_receiver() {
+    let mut f = Fixture::new();
+    let (a, b) = tokio::join!(endpoint(), endpoint());
+    let events = queued(&mut f);
+    for mode in 0..4 {
+        let (left, right) = pair_for(&a, &b, SYNC_ALPN).await;
+        let malformed = async {
+            let (mut send, _recv) = raw_client(&left, &mut f.a, &f.owner, &f.member).await;
+            send.write_all(&[1]).await.unwrap();
+            match mode {
+                0 => send.write_all(&u32::MAX.to_be_bytes()).await.unwrap(),
+                1 => {
+                    // One valid event but a second frame is missing.
+                    send.write_all(&2u32.to_be_bytes()).await.unwrap();
+                    send.write_all(&(events[0].wire.len() as u32).to_be_bytes())
+                        .await
+                        .unwrap();
+                    send.write_all(&events[0].wire).await.unwrap();
+                }
+                2 => {
+                    // Duplicated event ID in a single batch.
+                    send.write_all(&2u32.to_be_bytes()).await.unwrap();
+                    for _ in 0..2 {
+                        send.write_all(&(events[0].wire.len() as u32).to_be_bytes())
+                            .await
+                            .unwrap();
+                        send.write_all(&events[0].wire).await.unwrap();
+                    }
+                }
+                _ => {
+                    // Extra trailing byte after an empty batch.
+                    send.write_all(&0u32.to_be_bytes()).await.unwrap();
+                    send.write_all(&[7]).await.unwrap();
+                }
+            }
+            send.finish().unwrap();
+        };
+        let (_, received) = tokio::join!(
+            malformed,
+            serve_sync(&right, &mut f.b, &f.member, pin(&a, &f.owner))
+        );
+        assert!(received.is_err(), "mode {mode}");
+        assert_ne!(
+            f.a.ledger().unwrap().projection().unwrap(),
+            f.b.ledger().unwrap().projection().unwrap()
+        );
+    }
+    assert_eq!(batch_pair(&mut f, &a, &b).await.len(), 1);
+    tokio::join!(a.close(), b.close());
+}
+
+fn close_epoch(
+    f: &mut Fixture,
+    previous: Id,
+    epoch: u64,
+    events: &[EpochEvent],
+    action: MembershipAction,
+) -> Id {
+    let mut ids: Vec<_> = events.iter().map(|e| e.id).collect();
+    ids.sort();
+    let c = MembershipCommit::sign(
+        MembershipBody {
+            group: f.group,
+            previous,
+            epoch: epoch + 1,
+            sealed_events: epoch_seal(f.group, previous, epoch, &ids).unwrap(),
+            action,
+        },
+        &f.owner,
+    )
+    .unwrap();
+    let mut sorted = events.to_vec();
+    sorted.sort_by_key(|e| e.id);
+    f.a.ingest_membership_wire(&c.to_wire().unwrap()).unwrap();
+    f.a.finalize(c.id, &sorted).unwrap();
+    c.id
+}
+
+#[tokio::test]
+async fn v2_historical_pull_resumes_from_durable_checkpoint_then_live_batch() {
+    let mut f = Fixture::new();
+    let (a, b) = tokio::join!(endpoint(), endpoint());
+    let group = f.group;
+    let member = member_id(&f.member.verifying_key().to_bytes());
+    let event = EpochEvent::from_wire(&queued(&mut f)[0].wire).unwrap();
+    let first = close_epoch(
+        &mut f,
+        group,
+        0,
+        &[event],
+        MembershipAction::SetRole {
+            member,
+            role: Role::Viewer,
+        },
+    );
+    let second = close_epoch(
+        &mut f,
+        first,
+        1,
+        &[],
+        MembershipAction::SetRole {
+            member,
+            role: Role::Member,
+        },
+    );
+    let fresh = append(&mut f, second, 2, [10; 32], None);
+    // Live transfer refuses mismatched signed heads.
+    let (left, right) = pair_for(&a, &b, SYNC_ALPN).await;
+    let (sent, received) = tokio::join!(
+        push_batch(&left, &mut f.a, &f.owner, pin(&b, &f.member)),
+        serve_sync(&right, &mut f.b, &f.member, pin(&a, &f.owner))
+    );
+    assert!(sent.is_err() && received.is_err());
+    // Lagging replica dials the source; one closure per freshly authenticated session.
+    for (previous, next) in [(group, first), (first, second)] {
+        let (left, right) = pair_for(&b, &a, SYNC_ALPN).await;
+        let (pulled, served) = tokio::join!(
+            pull_next_closure(&left, &mut f.b, &f.member, pin(&a, &f.owner)),
+            serve_sync(&right, &mut f.a, &f.owner, pin(&b, &f.member))
+        );
+        assert_eq!(pulled.unwrap(), next);
+        assert_eq!(served.unwrap(), Served::Closure { previous });
+        left.close(0u32.into(), b"done");
+        f.b = EpochStore::open(&f._dir.path().join("b.db"), &[42; 32], group).unwrap();
+        assert_eq!(f.b.ledger().unwrap().applied_head(), next);
+    }
+    assert_eq!(batch_pair(&mut f, &a, &b).await, vec![fresh.id]);
+    assert_eq!(
+        f.a.ledger().unwrap().projection().unwrap(),
+        f.b.ledger().unwrap().projection().unwrap()
+    );
+    tokio::join!(a.close(), b.close());
+}
+
+#[tokio::test]
+async fn v2_removed_peer_cannot_pull_history() {
+    let mut f = Fixture::new();
+    let (a, b) = tokio::join!(endpoint(), endpoint());
+    let group = f.group;
+    let member = member_id(&f.member.verifying_key().to_bytes());
+    let event = EpochEvent::from_wire(&queued(&mut f)[0].wire).unwrap();
+    close_epoch(
+        &mut f,
+        group,
+        0,
+        &[event],
+        MembershipAction::Remove { member },
+    );
+    let (left, right) = pair_for(&b, &a, SYNC_ALPN).await;
+    let (pulled, served) = tokio::join!(
+        pull_next_closure(&left, &mut f.b, &f.member, pin(&a, &f.owner)),
+        serve_sync(&right, &mut f.a, &f.owner, pin(&b, &f.member))
+    );
+    assert!(pulled.is_err() && served.is_err());
+    assert_eq!(f.b.ledger().unwrap().applied_head(), group);
+    tokio::join!(a.close(), b.close());
+}
+
+async fn raw_server(
+    conn: &Connection,
+    store: &mut EpochStore,
+    local: &SigningKey,
+    remote: &SigningKey,
+) -> (
+    iroh::endpoint::SendStream,
+    iroh::endpoint::RecvStream,
+    AuthenticatedPeer,
+    Id,
+) {
+    let mut binding = [0; 32];
+    conn.export_keying_material(
+        &mut binding,
+        b"EXPORTER-decentralized-expenses-peer-v1",
+        SYNC_ALPN,
+    )
+    .unwrap();
+    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+    let h = store
+        .begin_peer(
+            member_id(&local.verifying_key().to_bytes()),
+            member_id(&remote.verifying_key().to_bytes()),
+            PeerRole::Responder,
+            binding,
+        )
+        .unwrap();
+    let mut hello = [0; PEER_HELLO_BYTES];
+    recv.read_exact(&mut hello).await.unwrap();
+    send.write_all(&h.hello_wire().unwrap()).await.unwrap();
+    let p = h.prove(&hello, local).unwrap();
+    let mut proof = [0; PEER_PROOF_BYTES];
+    recv.read_exact(&mut proof).await.unwrap();
+    let own = p.proof_wire().to_vec();
+    let peer = store.finish_peer(p, &proof, binding).unwrap();
+    send.write_all(&own).await.unwrap();
+    (send, recv, peer, binding)
+}
+
+#[tokio::test]
+async fn v2_interrupted_closure_retries_same_head_without_partial_application() {
+    let mut f = Fixture::new();
+    let (a, b) = tokio::join!(endpoint(), endpoint());
+    let group = f.group;
+    let member = member_id(&f.member.verifying_key().to_bytes());
+    let event = EpochEvent::from_wire(&queued(&mut f)[0].wire).unwrap();
+    let head = close_epoch(
+        &mut f,
+        group,
+        0,
+        &[event],
+        MembershipAction::SetRole {
+            member,
+            role: Role::Viewer,
+        },
+    );
+    let (left, right) = pair_for(&b, &a, SYNC_ALPN).await;
+    let truncated = async {
+        let (mut send, mut recv, peer, binding) =
+            raw_server(&right, &mut f.a, &f.owner, &f.member).await;
+        assert_eq!(recv.read_to_end(1).await.unwrap(), vec![2]);
+        let wire =
+            f.a.peer_export_catchup(&peer, binding, peer.remote_applied_head())
+                .unwrap()
+                .unwrap();
+        send.write_all(&(wire.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        send.write_all(&wire[..wire.len() / 2]).await.unwrap();
+        send.finish().unwrap();
+    };
+    let (pulled, ()) = tokio::join!(
+        pull_next_closure(&left, &mut f.b, &f.member, pin(&a, &f.owner)),
+        truncated
+    );
+    assert!(pulled.is_err());
+    f.b = EpochStore::open(&f._dir.path().join("b.db"), &[42; 32], group).unwrap();
+    assert_eq!(f.b.ledger().unwrap().applied_head(), group);
+    assert_eq!(
+        f.b.ledger().unwrap().history().current().unwrap().head,
+        group
+    );
+    let (left, right) = pair_for(&b, &a, SYNC_ALPN).await;
+    let (pulled, served) = tokio::join!(
+        pull_next_closure(&left, &mut f.b, &f.member, pin(&a, &f.owner)),
+        serve_sync(&right, &mut f.a, &f.owner, pin(&b, &f.member))
+    );
+    assert_eq!(pulled.unwrap(), head);
+    assert_eq!(served.unwrap(), Served::Closure { previous: group });
+    assert_eq!(
+        f.a.ledger().unwrap().projection().unwrap(),
+        f.b.ledger().unwrap().projection().unwrap()
+    );
+    left.close(0u32.into(), b"done");
+    tokio::join!(a.close(), b.close());
+}
+
+#[tokio::test]
+async fn v2_reordered_valid_receipts_cannot_dequeue_batch() {
+    let mut f = Fixture::new();
+    let (a, b) = tokio::join!(endpoint(), endpoint());
+    let group = f.group;
+    append(&mut f, group, 0, [10; 32], None);
+    let (left, right) = pair_for(&a, &b, SYNC_ALPN).await;
+    let wrong_order = async {
+        let (mut send, mut recv, peer, binding) =
+            raw_server(&right, &mut f.b, &f.member, &f.owner).await;
+        let mut op = [0; 1];
+        recv.read_exact(&mut op).await.unwrap();
+        assert_eq!(op, [1]);
+        let mut count = [0; 4];
+        recv.read_exact(&mut count).await.unwrap();
+        assert_eq!(u32::from_be_bytes(count), 2);
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let mut size = [0; 4];
+            recv.read_exact(&mut size).await.unwrap();
+            let mut wire = vec![0; u32::from_be_bytes(size) as usize];
+            recv.read_exact(&mut wire).await.unwrap();
+            ids.push(EpochEvent::from_wire(&wire).unwrap().id);
+            f.b.peer_ingest_event(&peer, binding, &wire).unwrap();
+        }
+        assert!(recv.read_to_end(0).await.unwrap().is_empty());
+        send.write_all(&count).await.unwrap();
+        // Both are valid signed receipts, but the wrong positional order.
+        for id in ids.into_iter().rev() {
+            let body = f.b.peer_delivery_body(&peer, binding, id).unwrap();
+            let receipt = DeliveryReceipt::sign(body, &f.member).unwrap();
+            send.write_all(&receipt.to_wire().unwrap()).await.unwrap();
+        }
+        send.finish().unwrap();
+    };
+    let (sent, ()) = tokio::join!(
+        push_batch(&left, &mut f.a, &f.owner, pin(&b, &f.member)),
+        wrong_order
+    );
+    assert_eq!(sent, Err(NetworkError::Protocol));
+    assert_eq!(queued(&mut f).len(), 2);
+    assert_eq!(batch_pair(&mut f, &a, &b).await.len(), 2);
+    assert!(queued(&mut f).is_empty());
     tokio::join!(a.close(), b.close());
 }
