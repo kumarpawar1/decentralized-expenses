@@ -194,3 +194,5 @@ process death, FFI and device builds. The CI Android target check compiles
 the bundled SQLite C source with Android NDK API 24; it does not link an APK
 or exercise runtime behavior. The final protocol and storage version may
 change before beta; never use real financial data in these prototypes.
+
+Transport-facing session wrappers are documented in [peer sessions](peer-sessions.md).

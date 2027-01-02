@@ -2,9 +2,9 @@
 //! Experimental atomic epoch journal. Not a network protocol or E2EE layer.
 use super::{catchup, Format, Journal, Result, StoreError};
 use expense_ledger::{
-    DeliveryBody, DeliveryReceipt, EpochEvent, EpochLedger, FinalizeReport, Genesis, Id,
-    IngestReport, LedgerError, MembershipCommit, MembershipStatus, Status,
-    MAX_EPOCH_EVENT_WIRE_BYTES,
+    AuthenticatedPeer, DeliveryBody, DeliveryReceipt, EpochEvent, EpochLedger, FinalizeReport,
+    Genesis, Id, IngestReport, LedgerError, MembershipCommit, MembershipStatus, PeerHandshake,
+    PeerRole, PendingPeerProof, Status, MAX_EPOCH_EVENT_WIRE_BYTES,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -292,6 +292,138 @@ impl EpochStore {
         self.journal.ready()?;
         Ok(&self.state.quarantine)
     }
+    /// Bind a fresh authentication attempt to the current durable journal
+    /// and the caller's independently obtained secure-channel binding.
+    pub fn begin_peer(
+        &mut self,
+        local: Id,
+        remote: Id,
+        role: PeerRole,
+        binding: Id,
+    ) -> Result<PeerHandshake> {
+        self.journal.append(&[], MAX_EPOCH_JOURNAL_RECORDS)?;
+        Ok(PeerHandshake::begin(
+            self.state.ledger.history(),
+            self.state.ledger.applied_head(),
+            local,
+            remote,
+            role,
+            binding,
+        )?)
+    }
+
+    pub fn finish_peer(
+        &mut self,
+        pending: PendingPeerProof,
+        proof: &[u8],
+        binding: Id,
+    ) -> Result<AuthenticatedPeer> {
+        self.journal.append(&[], MAX_EPOCH_JOURNAL_RECORDS)?;
+        Ok(pending.finish(
+            proof,
+            self.state.ledger.history(),
+            self.state.ledger.applied_head(),
+            binding,
+        )?)
+    }
+
+    fn authorize_peer(
+        &mut self,
+        peer: &AuthenticatedPeer,
+        binding: Id,
+        aligned: bool,
+    ) -> Result<()> {
+        self.journal.append(&[], MAX_EPOCH_JOURNAL_RECORDS)?;
+        peer.authorize(
+            self.state.ledger.history(),
+            self.state.ledger.applied_head(),
+            binding,
+        )?;
+        if aligned && !peer.aligned() {
+            return Err(LedgerError::UnfinalizedEpoch.into());
+        }
+        Ok(())
+    }
+
+    /// These wrappers are the transport-facing API. Raw local store methods
+    /// remain available for trusted local calls and test fixtures.
+    pub fn peer_outbox(
+        &mut self,
+        peer: &AuthenticatedPeer,
+        binding: Id,
+        limit: usize,
+    ) -> Result<Vec<QueuedEvent>> {
+        self.authorize_peer(peer, binding, true)?;
+        self.outbox(peer.local(), peer.peer_id(), limit)
+    }
+
+    pub fn peer_ingest_event(
+        &mut self,
+        peer: &AuthenticatedPeer,
+        binding: Id,
+        wire: &[u8],
+    ) -> Result<IngestReport> {
+        self.authorize_peer(peer, binding, true)?;
+        self.ingest_wire(wire)
+    }
+
+    pub fn peer_delivery_body(
+        &mut self,
+        peer: &AuthenticatedPeer,
+        binding: Id,
+        event: Id,
+    ) -> Result<DeliveryBody> {
+        self.authorize_peer(peer, binding, true)?;
+        self.delivery_body(peer.peer_id(), peer.local(), event)
+    }
+
+    pub fn peer_record_receipt(
+        &mut self,
+        peer: &AuthenticatedPeer,
+        binding: Id,
+        wire: &[u8],
+    ) -> Result<bool> {
+        self.authorize_peer(peer, binding, true)?;
+        let receipt = DeliveryReceipt::from_wire(wire)?;
+        if receipt.body.sender != peer.local() || receipt.body.recipient != peer.peer_id() {
+            return Err(LedgerError::Forbidden.into());
+        }
+        self.record_delivery_receipt(wire)
+    }
+
+    pub fn peer_export_catchup(
+        &mut self,
+        peer: &AuthenticatedPeer,
+        binding: Id,
+        previous: Id,
+    ) -> Result<Option<Vec<u8>>> {
+        self.authorize_peer(peer, binding, false)?;
+        self.export_catchup(peer.local(), peer.peer_id(), previous)
+    }
+
+    pub fn peer_apply_catchup(
+        &mut self,
+        peer: &AuthenticatedPeer,
+        binding: Id,
+        wire: &[u8],
+    ) -> Result<CatchupStatus> {
+        self.authorize_peer(peer, binding, false)?;
+        if !peer.remote_ready() {
+            return Err(LedgerError::UnfinalizedEpoch.into());
+        }
+        self.apply_catchup(wire)
+    }
+
+    pub fn peer_ingest_membership(
+        &mut self,
+        peer: &AuthenticatedPeer,
+        binding: Id,
+        wire: &[u8],
+    ) -> Result<MembershipStatus> {
+        self.authorize_peer(peer, binding, false)?;
+        self.ingest_membership_wire(wire)
+    }
+
     /// Export exactly one successive closure for a current member pair.
     /// The caller must authorize the actual transport identities and encrypt
     /// the package. None means the requested head equals our applied head,

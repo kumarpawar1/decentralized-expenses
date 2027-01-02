@@ -80,3 +80,13 @@ member export authorization and new-member bootstrap. Full history sharing
 for current members is the prototype policy. Remaining: authenticated
 head exchange, chunked/resumable transport, encrypted peer sessions,
 network scheduler, group key management and recovery.
+
+Phase 2 fourteenth slice: transport-neutral mutual membership authentication
+using OS-random nonces, role-separated signed transcripts with externally
+provided secure-channel binding, authenticated known/applied head claims,
+and guarded store operations for membership, catch-up, outbox and receipts.
+Reauthentication after membership/checkpoint changes; stale writers and
+removed peers blocked. Remaining: actual TLS/QUIC exporter integration,
+invitation/bootstrap and version negotiation over transport, chunking,
+connection scheduling, E2EE, key recovery and Android runtime.
+See [peer sessions](peer-sessions.md).
