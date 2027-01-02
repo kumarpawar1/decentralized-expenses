@@ -402,3 +402,55 @@ fn signed_correction_survives_restart_and_omitted_revision_is_quarantined() {
     );
     assert_eq!(s.ledger().unwrap().inventory().unwrap().len(), 2);
 }
+
+#[test]
+fn former_member_settlement_replays_pending_receipt_after_restart() {
+    let t = Temp::new();
+    let f = Fixture::new();
+    let mut s = f.create(&t);
+    let e = f.event(1, None);
+    let remove = f.remove(std::slice::from_ref(&e));
+    membership(&mut s, &remove);
+    s.finalize(remove.id, std::slice::from_ref(&e)).unwrap();
+    drop(s);
+    let mut s = f.open(&t);
+    let former = SigningKey::from_bytes(&[2; 32]);
+    let mut body = EventBody::propose_settlement(
+        f.genesis.id,
+        [7; 32],
+        f.member,
+        f.genesis.body.owner,
+        "EUR".into(),
+        60,
+        "synthetic".into(),
+    )
+    .unwrap();
+    body.epoch = 1;
+    let p = EpochEvent::sign(remove.id, body, &former).unwrap();
+    let r = EpochEvent::sign(
+        remove.id,
+        p.confirm_body(f.genesis.body.owner, 1).unwrap(),
+        &f.owner,
+    )
+    .unwrap();
+    assert_eq!(ingest(&mut s, &r).status, Status::Pending);
+    drop(s);
+    let mut s = f.open(&t);
+    assert_eq!(
+        s.ledger().unwrap().projection().unwrap().balances["EUR"][&hex_id(&f.member)],
+        -100
+    );
+    assert_eq!(ingest(&mut s, &p).activated.len(), 2);
+    drop(s);
+    let mut s = f.open(&t);
+    assert_eq!(
+        s.ledger().unwrap().projection().unwrap().balances["EUR"][&hex_id(&f.member)],
+        -40
+    );
+    assert_eq!(ingest(&mut s, &r).status, Status::Duplicate);
+    assert_eq!(ingest(&mut s, &p).status, Status::Duplicate);
+    assert_eq!(
+        s.ledger().unwrap().projection().unwrap().settlements.len(),
+        1
+    );
+}

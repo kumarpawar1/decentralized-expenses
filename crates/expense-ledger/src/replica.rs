@@ -45,6 +45,9 @@ pub struct Projection {
 pub struct Ledger {
     genesis: Genesis,
     roster: BTreeSet<String>,
+    // None for the legacy fixed-roster ledger. Epoch confirmation must
+    // have an active writer on at least one side at the confirmation epoch.
+    active_settlers: Option<BTreeSet<Id>>,
     events: BTreeMap<Id, Event>,
     pending: BTreeMap<Id, Event>,
     rejected: BTreeSet<Id>,
@@ -56,6 +59,7 @@ impl Ledger {
         Ok(Self {
             genesis,
             roster,
+            active_settlers: None,
             events: BTreeMap::new(),
             pending: BTreeMap::new(),
             rejected: BTreeSet::new(),
@@ -69,6 +73,15 @@ impl Ledger {
     }
     pub(crate) fn set_projection_roster(&mut self, roster: BTreeSet<String>) {
         self.roster = roster;
+    }
+    pub(crate) fn set_active_settlers(&mut self, roster: &BTreeMap<Id, Member>) {
+        self.active_settlers = Some(
+            roster
+                .iter()
+                .filter(|(_, member)| member.role != Role::Viewer)
+                .map(|(id, _)| *id)
+                .collect(),
+        );
     }
     pub fn pending_count(&self) -> usize {
         self.pending.len()
@@ -160,6 +173,13 @@ impl Ledger {
             }
             let (_, recipient) = parent.body.settlement_parties()?;
             if recipient != hex_id(&event.body.author) {
+                return Err(LedgerError::Forbidden);
+            }
+            // Also checked when an out-of-order confirmation drains.
+            // Both parties being former members cannot alter the group.
+            if self.active_settlers.as_ref().is_some_and(|active| {
+                !active.contains(&event.body.author) && !active.contains(&parent.body.author)
+            }) {
                 return Err(LedgerError::Forbidden);
             }
         }

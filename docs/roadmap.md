@@ -58,3 +58,10 @@ and immutable currency, causal resolution with finalized balance fallback,
 legacy-kind isolation and encrypted restart coverage. Departed-member
 corrections and settlement authorization, consent/review, capability
 negotiation, durable outbox and checkpoint/backup remain open.
+
+Phase 2 eleventh slice: bilateral departed-writer settlement authorization,
+historical finalized role/key tracking, active-counterparty constraint
+including pending receipt activation and sealed replay, and encrypted restart
+coverage. No restoration of general write authority. Private settlement
+exchange, former-key revocation, duplicate real-world payment review, version
+negotiation, durable synchronization queue and key recovery remain open.

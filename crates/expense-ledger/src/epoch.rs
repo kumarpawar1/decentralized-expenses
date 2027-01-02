@@ -84,16 +84,29 @@ impl EpochEvent {
             payload: None,
         })
     }
-    fn validate(&self, group: Id, snapshot: &MembershipSnapshot) -> Result<()> {
+    fn validate(
+        &self,
+        group: Id,
+        snapshot: &MembershipSnapshot,
+        historical: &BTreeMap<Id, Member>,
+    ) -> Result<()> {
         if self.body.group != group {
             return Err(LedgerError::WrongGroup);
         }
         if self.membership_head != snapshot.head || self.body.epoch != snapshot.epoch {
             return Err(LedgerError::StaleMembership);
         }
+        let settlement = self.body.kind.is_settlement();
         let author = snapshot
             .roster
             .get(&self.body.author)
+            .or_else(|| {
+                if settlement {
+                    historical.get(&self.body.author)
+                } else {
+                    None
+                }
+            })
             .filter(|m| m.role != Role::Viewer)
             .ok_or(LedgerError::Forbidden)?;
         if self.body.kind == Kind::CorrectSealed && author.role != Role::Admin {
@@ -104,17 +117,28 @@ impl EpochEvent {
             return Err(LedgerError::InvalidId);
         }
         verify_signature(&author.key, &bytes, &self.signature)?;
-        let roster = snapshot.roster.keys().map(hex_id).collect();
+        let roster = if settlement {
+            historical
+                .iter()
+                .filter(|(id, member)| {
+                    snapshot.roster.get(*id).unwrap_or(member).role != Role::Viewer
+                })
+                .map(|(id, _)| hex_id(id))
+                .collect()
+        } else {
+            snapshot.roster.keys().map(hex_id).collect()
+        };
         if let Some(payload) = &self.body.payload {
             payload.validate(&roster)?;
         }
         if self.body.kind == Kind::ProposeSettlement {
             let (_, to) = self.body.settlement_parties()?;
-            if !snapshot
-                .roster
-                .iter()
-                .any(|(id, m)| hex_id(id) == to && m.role != Role::Viewer)
-            {
+            // At least one currently authorized writer must be involved.
+            // Historical participants may propose only bilateral payments,
+            // never expenses or membership changes. A proposal is not debt.
+            if !snapshot.roster.iter().any(|(id, m)| {
+                m.role != Role::Viewer && (*id == self.body.author || hex_id(id) == to)
+            }) {
                 return Err(LedgerError::Forbidden);
             }
         }
@@ -145,7 +169,7 @@ pub struct EpochLedger {
     group: Id,
     history: MembershipHistory,
     applied_head: Id,
-    historical_roster: BTreeSet<String>,
+    historical_roster: BTreeMap<Id, Member>,
     sealed_expenses: BTreeMap<Id, SelectedExpense>,
     sealed: Ledger,
     working: Ledger,
@@ -154,8 +178,9 @@ pub struct EpochLedger {
 impl EpochLedger {
     pub fn new(genesis: Genesis, pin: Id) -> Result<Self> {
         let history = MembershipHistory::new(&genesis, pin)?;
-        let historical_roster = genesis.body.roster.keys().map(hex_id).collect();
-        let sealed = Ledger::new(genesis, pin)?;
+        let historical_roster = genesis.body.roster.clone();
+        let mut sealed = Ledger::new(genesis, pin)?;
+        sealed.set_active_settlers(&historical_roster);
         Ok(Self {
             group: pin,
             history,
@@ -189,7 +214,7 @@ impl EpochLedger {
         Ok(self.working.inventory())
     }
     pub fn ingest(&mut self, event: EpochEvent) -> Result<IngestReport> {
-        event.validate(self.group, self.ready()?)?;
+        event.validate(self.group, self.ready()?, &self.historical_roster)?;
         self.validate_against_sealed(&event, self.ready()?)?;
         let id = event.id;
         let report = self.working.ingest_authenticated(event.into_internal())?;
@@ -299,7 +324,7 @@ impl EpochLedger {
             .historical(commit_id)
             .ok_or(LedgerError::InvalidMembership)?;
         let mut roster = self.historical_roster.clone();
-        roster.extend(new.roster.keys().map(hex_id));
+        roster.extend(new.roster.clone());
         // Existing money engine bounds total historical identity count.
         if roster.len() > MAX_MEMBERS {
             return Err(LedgerError::ResourceLimit);
@@ -309,7 +334,7 @@ impl EpochLedger {
         if candidate.inventory().len() + events.len() > MAX_EVENTS {
             return Err(LedgerError::ResourceLimit);
         }
-        candidate.set_projection_roster(roster.clone());
+        candidate.set_projection_roster(roster.keys().map(hex_id).collect());
         // Validate every event against the closing roster before any mutation.
         // Build a bounded dependency index and replay in deterministic
         // topological order (no pending queue starvation on shuffled seals).
@@ -318,7 +343,7 @@ impl EpochLedger {
         let mut children: BTreeMap<Id, Vec<usize>> = BTreeMap::new();
         let mut ready = BTreeSet::new();
         for (i, event) in events.iter().enumerate() {
-            event.validate(self.group, old)?;
+            event.validate(self.group, old, &self.historical_roster)?;
             self.validate_against_sealed(event, old)?;
             if candidate.contains_event(&event.id) {
                 return Err(LedgerError::InvalidId);
@@ -362,6 +387,9 @@ impl EpochLedger {
         let included: BTreeSet<_> = ids.into_iter().collect();
         let omitted = self.observed.difference(&included).copied().collect();
         self.sealed_expenses = projection.expenses.into_iter().map(|e| (e.id, e)).collect();
+        // Replay the closing inventory with its own authority, not the
+        // new roster. Only after a valid seal change the confirmation gate.
+        candidate.set_active_settlers(&new.roster);
         self.applied_head = commit_id;
         self.historical_roster = roster;
         self.working = candidate.clone();
