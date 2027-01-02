@@ -84,13 +84,38 @@ immediate revocation on disconnected replicas.
   conflict retains its fallback but prevents another correction in later
   epochs; the UI must require resolution before closure in a future release.
 - Historical participant identities and balances remain in the projection
-  after removal. New expense allocations and new payment proposals may
-  reference only current members. A removed participant cannot record a new
-  payment without rejoining; a still-authorized recipient may confirm a
-  previously sealed payment proposal even after the payer is removed.
-  Confirmation remains bound to that exact proposal; repeated confirmations
-  across epochs never credit the amount twice. Payments remain external
-  claims rather than actual bank transfers.
+  after removal. Expense allocations still reference only current members.
+  The epoch ledger supports narrowly scoped bilateral settlement signatures
+  by a departed writer (last finalized role Admin or Member). Former
+  Viewers, unknown identities and currently demoted Viewers cannot sign new
+  settlements. The current roster overrides historical roles if present;
+  the historical key/role map is derived only from finalized membership
+  transitions, never from a fork or unfinalized membership.
+- A proposal must name an eligible payer and recipient, with at least one
+  currently active writer. The payer signs the exact group, current
+  membership head/epoch, unique payment nonce, parties, currency, amount
+  and note. A proposal alone has no financial effect. The recipient signs
+  a confirmation referencing the exact proposal ID. At confirmation,
+  at least one party must still be a current writer, including when a
+  pending receipt activates or a closure inventory replays. Repeated
+  confirmations of one proposal count only once, including across epochs.
+  A stale signed message cannot be silently reinterpreted at a new head.
+- This is a payment-recording protocol, not a transfer mechanism or proof
+  of bank payment. It deliberately does not cap a payment by a replica's
+  transient outstanding balance (which may differ offline); the parties
+  must verify the payment itself before signing. Different signed proposals
+  representing the same real-world payment are not recognized as duplicates.
+  A fresh random payment nonce and UI-level duplicate review remain necessary.
+- Former-member settlement authorization does **not** restore membership,
+  access to private expense records, or permission to write expenses.
+  The network is not implemented: private exchange of only the proposal,
+  receipt and authenticated current membership context, authentication,
+  abuse/rate limits, key revocation/recovery, and capability negotiation
+  with old epoch implementations are still required. Do not send the full
+  group inventory or group content keys to former members. The prototype
+  retains historical public keys; a compromised former signing key cannot
+  be revoked independently yet (recipient confirmation/active counterpart
+  remain necessary, but are not a substitute for revocation).
 - To preserve the existing financial-engine bounds, at most 100 distinct
   historical participant identities (including removed members), 100,000
   accepted plus pending/rejected financial events in a working ledger, and
@@ -103,8 +128,8 @@ immediate revocation on disconnected replicas.
 
 Epoch events, signed membership changes, exact closure inventories, fork
 evidence and quarantine are persisted in the separate epoch-aware journal.
-Remaining: rollback/checkpoint and recovery policies, departed-member
-settlement authorization, correction consent/review, wire negotiation,
+Remaining: rollback/checkpoint and recovery policies, private former-member
+settlement exchange and revocation, correction consent/review, wire negotiation,
 bounded synchronization and retransmission, group encryption/key rotation,
 owner succession, and Android Keystore/FFI remain open. No installable APK
 or production security claim.

@@ -613,3 +613,161 @@ fn rejected_correction_parents_cannot_be_sealed() {
     assert_eq!(l.applied_head(), join.id);
     assert_eq!(l.projection(), Err(LedgerError::UnfinalizedEpoch));
 }
+
+fn payment(
+    f: &Fixture,
+    l: &EpochLedger,
+    from: &SigningKey,
+    to: &SigningKey,
+    nonce: u8,
+    amount: i64,
+) -> EpochEvent {
+    let c = l.history().current().unwrap();
+    let mut body = EventBody::propose_settlement(
+        f.genesis.id,
+        [nonce; 32],
+        id(from),
+        id(to),
+        "EUR".into(),
+        amount,
+        "synthetic payment".into(),
+    )
+    .unwrap();
+    body.epoch = c.epoch;
+    EpochEvent::sign(c.head, body, from).unwrap()
+}
+fn receipt(l: &EpochLedger, proposal: &EpochEvent, to: &SigningKey) -> EpochEvent {
+    let c = l.history().current().unwrap();
+    EpochEvent::sign(c.head, proposal.confirm_body(id(to), c.epoch).unwrap(), to).unwrap()
+}
+
+#[test]
+fn departed_payer_can_settle_and_cannot_write_expenses() {
+    let f = Fixture::new();
+    let mut a = f.ledger();
+    let mut b = f.ledger();
+    let expense = f.expense(f.genesis.id, 0, 1, 1000, &f.member, id(&f.member));
+    let remove = f.remove(&a, std::slice::from_ref(&expense));
+    for l in [&mut a, &mut b] {
+        l.ingest_membership(remove.clone()).unwrap();
+        l.finalize(remove.id, std::slice::from_ref(&expense))
+            .unwrap();
+    }
+    let p = payment(&f, &a, &f.member, &f.owner, 2, 400);
+    let r = receipt(&a, &p, &f.owner);
+    a.ingest_wire(&p.to_wire().unwrap()).unwrap();
+    assert_eq!(
+        a.projection().unwrap().balances["EUR"][&hex_id(&id(&f.member))],
+        -1000
+    );
+    a.ingest(r.clone()).unwrap();
+    assert_eq!(b.ingest(r.clone()).unwrap().status, Status::Pending);
+    assert_eq!(b.ingest(p.clone()).unwrap().activated.len(), 2);
+    assert_eq!(a.projection().unwrap(), b.projection().unwrap());
+    assert_eq!(
+        a.projection().unwrap().balances["EUR"][&hex_id(&id(&f.member))],
+        -600
+    );
+    assert_eq!(a.ingest(p.clone()).unwrap().status, Status::Duplicate);
+    assert_eq!(a.ingest(r.clone()).unwrap().status, Status::Duplicate);
+    assert_eq!(
+        a.ingest(f.expense(remove.id, 1, 3, 10, &f.member, id(&f.owner))),
+        Err(LedgerError::Forbidden)
+    );
+    let events = sorted(vec![p.clone(), r]);
+    let join = f.add(&a, &events);
+    a.ingest_membership(join.clone()).unwrap();
+    a.finalize(join.id, &events).unwrap();
+    a.ingest(receipt(&a, &p, &f.owner)).unwrap();
+    assert_eq!(
+        a.projection().unwrap().balances["EUR"][&hex_id(&id(&f.member))],
+        -600
+    );
+    assert_eq!(a.projection().unwrap().settlements.len(), 1);
+}
+
+#[test]
+fn departed_recipient_requires_same_signed_claim_and_active_payer() {
+    let f = Fixture::new();
+    let mut l = f.ledger();
+    let remove = f.remove(&l, &[]);
+    l.ingest_membership(remove.clone()).unwrap();
+    l.finalize(remove.id, &[]).unwrap();
+    let p = payment(&f, &l, &f.owner, &f.member, 4, 150);
+    let r = receipt(&l, &p, &f.member);
+    let mut wrong = r.body.clone();
+    wrong.author = id(&f.owner);
+    let wrong = EpochEvent::sign(remove.id, wrong, &f.owner).unwrap();
+    assert_eq!(l.ingest(r.clone()).unwrap().status, Status::Pending);
+    l.ingest(p.clone()).unwrap();
+    assert_eq!(l.ingest(wrong), Err(LedgerError::Forbidden));
+    let view = l.projection().unwrap();
+    assert_eq!(view.balances["EUR"][&hex_id(&id(&f.member))], -150);
+    assert_eq!(view.balances["EUR"].values().sum::<i128>(), 0);
+    let mut bad = r;
+    bad.signature[0] ^= 1;
+    assert_eq!(l.ingest(bad), Err(LedgerError::InvalidSignature));
+    assert!(!l
+        .history()
+        .current()
+        .unwrap()
+        .roster
+        .contains_key(&id(&f.member)));
+}
+
+#[test]
+fn two_departed_parties_cannot_propose_or_confirm_even_with_old_valid_claim() {
+    let f = Fixture::new();
+    let mut l = f.ledger();
+    let add = f.add(&l, &[]);
+    l.ingest_membership(add.clone()).unwrap();
+    l.finalize(add.id, &[]).unwrap();
+    let p = payment(&f, &l, &f.member, &f.new, 5, 100);
+    let remove = f.remove(&l, std::slice::from_ref(&p));
+    l.ingest_membership(remove.clone()).unwrap();
+    l.finalize(remove.id, std::slice::from_ref(&p)).unwrap();
+    let remove_new = f.commit(&l, MembershipAction::Remove { member: id(&f.new) }, &[]);
+    l.ingest_membership(remove_new.clone()).unwrap();
+    l.finalize(remove_new.id, &[]).unwrap();
+    let r = receipt(&l, &p, &f.new);
+    assert_eq!(l.ingest(r), Err(LedgerError::Forbidden));
+    let p2 = payment(&f, &l, &f.member, &f.new, 6, 100);
+    assert_eq!(l.ingest(p2), Err(LedgerError::Forbidden));
+    assert!(l.projection().unwrap().settlements[0]
+        .confirmation
+        .is_none());
+}
+
+#[test]
+fn viewer_demotion_survives_departure_and_unknown_identity_is_forbidden() {
+    let f = Fixture::new();
+    let mut l = f.ledger();
+    let demote = f.commit(
+        &l,
+        MembershipAction::SetRole {
+            member: id(&f.member),
+            role: Role::Viewer,
+        },
+        &[],
+    );
+    l.ingest_membership(demote.clone()).unwrap();
+    l.finalize(demote.id, &[]).unwrap();
+    let remove = f.remove(&l, &[]);
+    l.ingest_membership(remove.clone()).unwrap();
+    l.finalize(remove.id, &[]).unwrap();
+    assert_eq!(
+        l.ingest(payment(&f, &l, &f.member, &f.owner, 7, 100)),
+        Err(LedgerError::Forbidden)
+    );
+    assert_eq!(
+        l.ingest(payment(&f, &l, &f.new, &f.owner, 8, 100)),
+        Err(LedgerError::Forbidden)
+    );
+    assert!(l
+        .ingest(payment(&f, &l, &f.owner, &f.member, 9, 100))
+        .is_err());
+    assert!(l
+        .ingest(payment(&f, &l, &f.owner, &f.new, 10, 100))
+        .is_err());
+    assert!(l.projection().unwrap().settlements.is_empty());
+}
