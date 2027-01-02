@@ -76,38 +76,7 @@ pub async fn push_batch(
             &mut recv,
         )
         .await?;
-        let batch = store
-            .peer_outbox(&peer, channel, MAX_BATCH_EVENTS)
-            .map_err(|_| NetworkError::Store)?;
-        write(&mut send, &[BATCH]).await?;
-        write_u32(&mut send, batch.len()).await?;
-        for event in &batch {
-            send_frame(&mut send, &event.wire, MAX_EPOCH_EVENT_WIRE_BYTES).await?;
-        }
-        finish(&mut send)?;
-        let count = read_u32(&mut recv).await?;
-        if count != batch.len() {
-            return Err(NetworkError::Protocol);
-        }
-        let mut receipts = Vec::with_capacity(count);
-        for event in &batch {
-            let mut wire = [0; DELIVERY_RECEIPT_BYTES];
-            read(&mut recv, &mut wire).await?;
-            let receipt = DeliveryReceipt::from_wire(&wire).map_err(|_| NetworkError::Ledger)?;
-            if receipt.body.event != event.id {
-                return Err(NetworkError::Protocol);
-            }
-            receipts.push(wire);
-        }
-        eof(&mut recv).await?;
-        // Individually verified and committed. If a later signature fails, a
-        // valid earlier receipt stays durable and only the remainder retries.
-        for wire in receipts {
-            store
-                .peer_record_receipt(&peer, channel, &wire)
-                .map_err(|_| NetworkError::Store)?;
-        }
-        Ok(batch.into_iter().map(|event| event.id).collect())
+        send_batch(store, &peer, channel, &mut send, &mut recv).await
     })
     .await
     .map_err(|_| NetworkError::Deadline)?;
@@ -141,38 +110,7 @@ pub async fn pull_next_closure(
             &mut recv,
         )
         .await?;
-        let previous = store
-            .ledger()
-            .map_err(|_| NetworkError::Store)?
-            .applied_head();
-        if !peer.remote_ready() || peer.remote_applied_head() == previous {
-            return Err(NetworkError::Protocol);
-        }
-        write(&mut send, &[CLOSURE]).await?;
-        finish(&mut send)?;
-        let wire = read_frame(&mut recv, MAX_CATCHUP_WIRE_BYTES).await?;
-        eof(&mut recv).await?;
-        // Validate the requested predecessor before admitting a transition.
-        // Store still independently verifies owner signature, committed seal,
-        // event membership, financial invariants and all causal dependencies.
-        let bundle = ClosureBundle::from_wire(&wire).map_err(|_| NetworkError::Store)?;
-        if bundle.commit.body.previous != previous {
-            return Err(NetworkError::Protocol);
-        }
-        let head = bundle.commit.id;
-        drop(bundle);
-        store
-            .peer_apply_catchup(&peer, channel, &wire)
-            .map_err(|_| NetworkError::Store)?;
-        if store
-            .ledger()
-            .map_err(|_| NetworkError::Store)?
-            .applied_head()
-            != head
-        {
-            return Err(NetworkError::Store);
-        }
-        Ok(head)
+        pull_closure(store, &peer, channel, &mut send, &mut recv).await
     })
     .await
     .map_err(|_| NetworkError::Deadline)?;
@@ -211,70 +149,375 @@ pub async fn serve_sync(
         let mut op = [0; 1];
         read(&mut recv, &mut op).await?;
         match op[0] {
-            BATCH => {
-                // Check alignment even for an empty batch.
-                store
-                    .peer_outbox(&peer, channel, 0)
-                    .map_err(|_| NetworkError::Store)?;
-                let count = read_u32(&mut recv).await?;
-                if count > MAX_BATCH_EVENTS {
-                    return Err(NetworkError::Protocol);
-                }
-                let mut events = Vec::with_capacity(count);
-                let mut ids = BTreeSet::new();
-                let mut remaining = MAX_BATCH_BYTES;
-                for _ in 0..count {
-                    let wire =
-                        read_frame(&mut recv, remaining.min(MAX_EPOCH_EVENT_WIRE_BYTES)).await?;
-                    remaining -= wire.len();
-                    let event = EpochEvent::from_wire(&wire).map_err(|_| NetworkError::Ledger)?;
-                    if !ids.insert(event.id) {
-                        return Err(NetworkError::Protocol);
-                    }
-                    events.push((event.id, wire));
-                }
-                // A truncated, oversized, duplicate-ID, malformed or trailing
-                // frame does not mutate the ledger. Semantic rejection after
-                // admission can leave individually accepted events durable.
-                eof(&mut recv).await?;
-                for (_, wire) in &events {
-                    store
-                        .peer_ingest_event(&peer, channel, wire)
-                        .map_err(|_| NetworkError::Store)?;
-                }
-                // Check all are accepted (not just pending) before sending any
-                // signed receipt. Parents in the same batch can activate children.
-                let mut receipts = Vec::with_capacity(count);
-                for (id, _) in &events {
-                    let body = store
-                        .peer_delivery_body(&peer, channel, *id)
-                        .map_err(|_| NetworkError::Store)?;
-                    let receipt =
-                        DeliveryReceipt::sign(body, key).map_err(|_| NetworkError::Ledger)?;
-                    receipts.push(receipt.to_wire().map_err(|_| NetworkError::Ledger)?);
-                }
-                write_u32(&mut send, count).await?;
-                for wire in receipts {
-                    write(&mut send, &wire).await?;
-                }
-                finish(&mut send)?;
-                Ok(Served::Batch(
-                    events.into_iter().map(|(id, _)| id).collect(),
-                ))
-            }
-            CLOSURE => {
-                eof(&mut recv).await?;
-                let previous = peer.remote_applied_head();
+            BATCH => receive_batch(store, key, &peer, channel, &mut send, &mut recv).await,
+            CLOSURE => serve_closure(store, &peer, channel, &mut send, &mut recv).await,
+            _ => Err(NetworkError::Protocol),
+        }
+    })
+    .await
+    .map_err(|_| NetworkError::Deadline)?;
+    guard.success = result.is_ok();
+    result
+}
+
+async fn send_batch(
+    store: &mut EpochStore,
+    peer: &AuthenticatedPeer,
+    channel: Id,
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+) -> Result<Vec<Id>> {
+    let batch = store
+        .peer_outbox(peer, channel, MAX_BATCH_EVENTS)
+        .map_err(|_| NetworkError::Store)?;
+    write(send, &[BATCH]).await?;
+    write_u32(send, batch.len()).await?;
+    for event in &batch {
+        send_frame(send, &event.wire, MAX_EPOCH_EVENT_WIRE_BYTES).await?;
+    }
+    finish(send)?;
+    let count = read_u32(recv).await?;
+    if count != batch.len() {
+        return Err(NetworkError::Protocol);
+    }
+    let mut receipts = Vec::with_capacity(count);
+    for event in &batch {
+        let mut wire = [0; DELIVERY_RECEIPT_BYTES];
+        read(recv, &mut wire).await?;
+        let receipt = DeliveryReceipt::from_wire(&wire).map_err(|_| NetworkError::Ledger)?;
+        if receipt.body.event != event.id {
+            return Err(NetworkError::Protocol);
+        }
+        receipts.push(wire);
+    }
+    eof(recv).await?;
+    // Individually verified and committed. If a later signature fails, a
+    // valid earlier receipt stays durable and only the remainder retries.
+    for wire in receipts {
+        store
+            .peer_record_receipt(peer, channel, &wire)
+            .map_err(|_| NetworkError::Store)?;
+    }
+    Ok(batch.into_iter().map(|event| event.id).collect())
+}
+
+async fn pull_closure(
+    store: &mut EpochStore,
+    peer: &AuthenticatedPeer,
+    channel: Id,
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+) -> Result<Id> {
+    let previous = store
+        .ledger()
+        .map_err(|_| NetworkError::Store)?
+        .applied_head();
+    if !peer.remote_ready() || peer.remote_applied_head() == previous {
+        return Err(NetworkError::Protocol);
+    }
+    write(send, &[CLOSURE]).await?;
+    finish(send)?;
+    receive_closure(store, peer, channel, previous, recv).await
+}
+
+async fn receive_closure(
+    store: &mut EpochStore,
+    peer: &AuthenticatedPeer,
+    channel: Id,
+    previous: Id,
+    recv: &mut RecvStream,
+) -> Result<Id> {
+    let wire = read_frame(recv, MAX_CATCHUP_WIRE_BYTES).await?;
+    eof(recv).await?;
+    // Validate the requested predecessor before admitting a transition.
+    // Store still independently verifies owner signature, committed seal,
+    // event membership, financial invariants and all causal dependencies.
+    let bundle = ClosureBundle::from_wire(&wire).map_err(|_| NetworkError::Store)?;
+    if bundle.commit.body.previous != previous {
+        return Err(NetworkError::Protocol);
+    }
+    let head = bundle.commit.id;
+    drop(bundle);
+    store
+        .peer_apply_catchup(peer, channel, &wire)
+        .map_err(|_| NetworkError::Store)?;
+    if store
+        .ledger()
+        .map_err(|_| NetworkError::Store)?
+        .applied_head()
+        != head
+    {
+        return Err(NetworkError::Store);
+    }
+    Ok(head)
+}
+
+async fn receive_batch(
+    store: &mut EpochStore,
+    key: &SigningKey,
+    peer: &AuthenticatedPeer,
+    channel: Id,
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+) -> Result<Served> {
+    // Check alignment even for an empty batch.
+    store
+        .peer_outbox(peer, channel, 0)
+        .map_err(|_| NetworkError::Store)?;
+    let count = read_u32(recv).await?;
+    if count > MAX_BATCH_EVENTS {
+        return Err(NetworkError::Protocol);
+    }
+    let mut events = Vec::with_capacity(count);
+    let mut ids = BTreeSet::new();
+    let mut remaining = MAX_BATCH_BYTES;
+    for _ in 0..count {
+        let wire = read_frame(recv, remaining.min(MAX_EPOCH_EVENT_WIRE_BYTES)).await?;
+        remaining -= wire.len();
+        let event = EpochEvent::from_wire(&wire).map_err(|_| NetworkError::Ledger)?;
+        if !ids.insert(event.id) {
+            return Err(NetworkError::Protocol);
+        }
+        events.push((event.id, wire));
+    }
+    // A truncated, oversized, duplicate-ID, malformed or trailing
+    // frame does not mutate the ledger. Semantic rejection after
+    // admission can leave individually accepted events durable.
+    eof(recv).await?;
+    for (_, wire) in &events {
+        store
+            .peer_ingest_event(peer, channel, wire)
+            .map_err(|_| NetworkError::Store)?;
+    }
+    // Check all are accepted (not just pending) before sending any
+    // signed receipt. Parents in the same batch can activate children.
+    let mut receipts = Vec::with_capacity(count);
+    for (id, _) in &events {
+        let body = store
+            .peer_delivery_body(peer, channel, *id)
+            .map_err(|_| NetworkError::Store)?;
+        let receipt = DeliveryReceipt::sign(body, key).map_err(|_| NetworkError::Ledger)?;
+        receipts.push(receipt.to_wire().map_err(|_| NetworkError::Ledger)?);
+    }
+    write_u32(send, count).await?;
+    for wire in receipts {
+        write(send, &wire).await?;
+    }
+    finish(send)?;
+    Ok(Served::Batch(
+        events.into_iter().map(|(id, _)| id).collect(),
+    ))
+}
+
+async fn serve_closure(
+    store: &mut EpochStore,
+    peer: &AuthenticatedPeer,
+    channel: Id,
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+) -> Result<Served> {
+    eof(recv).await?;
+    let previous = peer.remote_applied_head();
+    let wire = store
+        .peer_export_catchup(peer, channel, previous)
+        .map_err(|_| NetworkError::Store)?
+        .ok_or(NetworkError::Protocol)?;
+    send_frame(send, &wire, MAX_CATCHUP_WIRE_BYTES).await?;
+    finish(send)?;
+    // This only means that a closure was served, NOT that the
+    // recipient applied or saved it. Receiver's next signed head
+    // selects the next closure (or retries the same one).
+    Ok(Served::Closure { previous })
+}
+
+/// V3 adds automatic head-based selection and an offered historical closure.
+/// V2 remains unchanged on its own ALPN.
+pub const AUTO_ALPN: &[u8] = b"decentralized-expenses/epoch-auto/v3";
+const OFFER: u8 = 3;
+const DEFER: u8 = 4;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncStep {
+    Batch(Vec<Id>),
+    PulledClosure(Id),
+    OfferedClosure(Id),
+    Deferred,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AutoServed {
+    Existing(Served),
+    ReceivedClosure(Id),
+    Deferred,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Plan {
+    Batch,
+    Pull,
+    Offer,
+    Defer,
+}
+
+/// A head claim is not proof of global freshness. Only a locally known
+/// predecessor may be offered; an unknown remote ready head can be tried as
+/// a source, but the owner-signed closure still must validate locally.
+fn plan(store: &EpochStore, peer: &AuthenticatedPeer) -> Result<Plan> {
+    let ledger = store.ledger().map_err(|_| NetworkError::Store)?;
+    let applied = ledger.applied_head();
+    let known = ledger
+        .history()
+        .current()
+        .map_err(|_| NetworkError::Ledger)?
+        .head;
+    let remote = peer.remote_applied_head();
+    let local_epoch = ledger
+        .history()
+        .historical(applied)
+        .ok_or(NetworkError::Ledger)?
+        .epoch;
+    let remote_epoch = ledger.history().historical(remote).map(|h| h.epoch);
+    if peer.aligned() {
+        Ok(Plan::Batch)
+    } else if known == applied
+        && remote != applied
+        && remote_epoch.is_some_and(|epoch| epoch < local_epoch)
+    {
+        Ok(Plan::Offer)
+    } else if peer.remote_ready()
+        && remote != applied
+        && remote_epoch.is_none_or(|epoch| epoch > local_epoch)
+    {
+        Ok(Plan::Pull)
+    } else {
+        Ok(Plan::Defer)
+    }
+}
+
+/// One automatic transfer on a fully handshaken V3 client connection.
+/// A subsequent step must authenticate again, including after a closure.
+pub async fn auto_step(
+    conn: &Connection,
+    store: &mut EpochStore,
+    key: &SigningKey,
+    pin: PeerPin,
+) -> Result<SyncStep> {
+    let mut guard = Attempt {
+        conn,
+        success: false,
+    };
+    let result = tokio::time::timeout(DEADLINE, async {
+        let channel = binding(conn, pin, Side::Client, AUTO_ALPN)?;
+        let (mut send, mut recv) = conn.open_bi().await.map_err(|_| NetworkError::Transport)?;
+        let peer = handshake(
+            store,
+            key,
+            pin,
+            PeerRole::Initiator,
+            channel,
+            &mut send,
+            &mut recv,
+        )
+        .await?;
+        match plan(store, &peer)? {
+            Plan::Batch => Ok(SyncStep::Batch(
+                send_batch(store, &peer, channel, &mut send, &mut recv).await?,
+            )),
+            Plan::Pull => Ok(SyncStep::PulledClosure(
+                pull_closure(store, &peer, channel, &mut send, &mut recv).await?,
+            )),
+            Plan::Offer => {
                 let wire = store
-                    .peer_export_catchup(&peer, channel, previous)
+                    .peer_export_catchup(&peer, channel, peer.remote_applied_head())
                     .map_err(|_| NetworkError::Store)?
                     .ok_or(NetworkError::Protocol)?;
+                let head = ClosureBundle::from_wire(&wire)
+                    .map_err(|_| NetworkError::Store)?
+                    .commit
+                    .id;
+                write(&mut send, &[OFFER]).await?;
                 send_frame(&mut send, &wire, MAX_CATCHUP_WIRE_BYTES).await?;
                 finish(&mut send)?;
-                // This only means that a closure was served, NOT that the
-                // recipient applied or saved it. Receiver's next signed head
-                // selects the next closure (or retries the same one).
-                Ok(Served::Closure { previous })
+                let mut ack = [0; 32];
+                read(&mut recv, &mut ack).await?;
+                eof(&mut recv).await?;
+                if ack != head {
+                    return Err(NetworkError::Protocol);
+                }
+                // Channel-authenticated progress hint only. The next signed
+                // session head determines the next offer; no queue is deleted.
+                Ok(SyncStep::OfferedClosure(head))
+            }
+            Plan::Defer => {
+                write(&mut send, &[DEFER]).await?;
+                finish(&mut send)?;
+                eof(&mut recv).await?;
+                Ok(SyncStep::Deferred)
+            }
+        }
+    })
+    .await
+    .map_err(|_| NetworkError::Deadline)?;
+    guard.success = result.is_ok();
+    result
+}
+
+/// Trusted runtime must select pin from the provisioned endpoint map. No
+/// remote-supplied member mapping. Exactly one request per invocation.
+pub async fn serve_auto(
+    conn: &Connection,
+    store: &mut EpochStore,
+    key: &SigningKey,
+    pin: PeerPin,
+) -> Result<AutoServed> {
+    let mut guard = Attempt {
+        conn,
+        success: false,
+    };
+    let result = tokio::time::timeout(DEADLINE, async {
+        let channel = binding(conn, pin, Side::Server, AUTO_ALPN)?;
+        let (mut send, mut recv) = conn
+            .accept_bi()
+            .await
+            .map_err(|_| NetworkError::Transport)?;
+        let peer = handshake(
+            store,
+            key,
+            pin,
+            PeerRole::Responder,
+            channel,
+            &mut send,
+            &mut recv,
+        )
+        .await?;
+        let mut op = [0; 1];
+        read(&mut recv, &mut op).await?;
+        match op[0] {
+            BATCH => Ok(AutoServed::Existing(
+                receive_batch(store, key, &peer, channel, &mut send, &mut recv).await?,
+            )),
+            CLOSURE => Ok(AutoServed::Existing(
+                serve_closure(store, &peer, channel, &mut send, &mut recv).await?,
+            )),
+            OFFER => {
+                let previous = store
+                    .ledger()
+                    .map_err(|_| NetworkError::Store)?
+                    .applied_head();
+                if !peer.remote_ready() || peer.remote_applied_head() == previous {
+                    return Err(NetworkError::Protocol);
+                }
+                let head = receive_closure(store, &peer, channel, previous, &mut recv).await?;
+                // This head was applied durably, but the initiator must not
+                // treat this unsigned application acknowledgement as evidence
+                // beyond the authenticated connection.
+                write(&mut send, &head).await?;
+                finish(&mut send)?;
+                Ok(AutoServed::ReceivedClosure(head))
+            }
+            DEFER => {
+                eof(&mut recv).await?;
+                finish(&mut send)?;
+                Ok(AutoServed::Deferred)
             }
             _ => Err(NetworkError::Protocol),
         }

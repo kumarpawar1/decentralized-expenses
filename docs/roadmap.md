@@ -108,3 +108,15 @@ v1 remains supported. Remaining: automatic scheduling and head/direction
 selection, byte-offset chunking, invitation/bootstrap and peer address policy,
 WAN/CGNAT and relay testing, Android transport runtime, dependency audit.
 See [Iroh transport](iroh-transport.md).
+
+Phase 2 seventeenth slice: isolated v3 automatic head-based selection
+(push batch, offer/pull closure, defer) over the existing authenticated
+transport, plus caller-driven bounded peer scheduler with local pins,
+round-robin dialing, 10s dial deadline, per-peer exponential backoff and
+jitter, idle wakeup and status snapshots. No new dependencies. Real
+relay-disabled loopback tests cover both catch-up directions and a
+three-member delivery plus unreachable peer. Remaining: runtime arbitration
+of inbound/outbound work and concurrency, persistent identity/address
+configuration and retry policy, byte-offset chunking, invitation/bootstrap,
+WAN/CGNAT relay testing, Android runtime and production review.
+See [Iroh transport](iroh-transport.md).

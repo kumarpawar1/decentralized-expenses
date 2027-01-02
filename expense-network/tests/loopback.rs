@@ -3,8 +3,9 @@ use ed25519_dalek::SigningKey;
 use expense_ledger::*;
 use expense_money::{Allocation, Expense};
 use expense_network::{
-    pull_next_closure, push_batch, push_once, receive_once, serve_sync, NetworkError, PeerPin,
-    Served, ALPN, MAX_BATCH_EVENTS, SYNC_ALPN,
+    auto_step, pull_next_closure, push_batch, push_once, receive_once, serve_auto, serve_sync,
+    AutoServed, NetworkError, PeerPin, PeerScheduler, PeerTarget, Served, SyncStep, ALPN,
+    AUTO_ALPN, MAX_BATCH_EVENTS, SYNC_ALPN,
 };
 use expense_store::EpochStore;
 use iroh::{
@@ -20,20 +21,30 @@ struct Fixture {
     a: EpochStore,
     b: EpochStore,
     group: Id,
+    genesis_wire: Vec<u8>,
     event: Id,
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_extra(None)
+    }
+    fn with_extra(extra: Option<&SigningKey>) -> Self {
         let dir = TempDir::new().unwrap();
         let owner = SigningKey::from_bytes(&[1; 32]);
         let member = SigningKey::from_bytes(&[2; 32]);
         let a = Member::from_key(&owner.verifying_key(), Role::Admin);
         let b = Member::from_key(&member.verifying_key(), Role::Member);
+        let mut roster =
+            std::collections::BTreeMap::from([(a.id(), a.clone()), (b.id(), b.clone())]);
+        if let Some(key) = extra {
+            let c = Member::from_key(&key.verifying_key(), Role::Member);
+            roster.insert(c.id(), c);
+        }
         let genesis = Genesis::sign(
             GenesisBody {
                 nonce: [4; 32],
                 owner: a.id(),
-                roster: [(a.id(), a.clone()), (b.id(), b.clone())].into(),
+                roster,
             },
             &owner,
         )
@@ -71,6 +82,7 @@ impl Fixture {
             a: left,
             b: right,
             group,
+            genesis_wire: wire,
             event: event.id,
         }
     }
@@ -81,7 +93,7 @@ async fn endpoint() -> Endpoint {
         .clear_ip_transports()
         .bind_addr("127.0.0.1:0")
         .unwrap()
-        .alpns(vec![ALPN.to_vec(), SYNC_ALPN.to_vec()])
+        .alpns(vec![ALPN.to_vec(), SYNC_ALPN.to_vec(), AUTO_ALPN.to_vec()])
         .bind()
         .await
         .unwrap()
@@ -728,5 +740,301 @@ async fn v2_reordered_valid_receipts_cannot_dequeue_batch() {
     assert_eq!(queued(&mut f).len(), 2);
     assert_eq!(batch_pair(&mut f, &a, &b).await.len(), 2);
     assert!(queued(&mut f).is_empty());
+    tokio::join!(a.close(), b.close());
+}
+
+async fn auto_pair(
+    f: &mut Fixture,
+    a: &Endpoint,
+    b: &Endpoint,
+    reverse: bool,
+) -> (SyncStep, AutoServed) {
+    let (left, right) = if reverse {
+        pair_for(b, a, AUTO_ALPN).await
+    } else {
+        pair_for(a, b, AUTO_ALPN).await
+    };
+    let (sent, received) = if reverse {
+        tokio::join!(
+            auto_step(&left, &mut f.b, &f.member, pin(a, &f.owner)),
+            serve_auto(&right, &mut f.a, &f.owner, pin(b, &f.member))
+        )
+    } else {
+        tokio::join!(
+            auto_step(&left, &mut f.a, &f.owner, pin(b, &f.member)),
+            serve_auto(&right, &mut f.b, &f.member, pin(a, &f.owner))
+        )
+    };
+    left.close(0u32.into(), b"done");
+    (sent.unwrap(), received.unwrap())
+}
+
+#[tokio::test]
+async fn v3_ahead_peer_automatically_offers_history_then_pushes_live() {
+    let mut f = Fixture::new();
+    let (a, b) = tokio::join!(endpoint(), endpoint());
+    let group = f.group;
+    let member = member_id(&f.member.verifying_key().to_bytes());
+    let event = EpochEvent::from_wire(&queued(&mut f)[0].wire).unwrap();
+    let first = close_epoch(
+        &mut f,
+        group,
+        0,
+        &[event],
+        MembershipAction::SetRole {
+            member,
+            role: Role::Viewer,
+        },
+    );
+    let second = close_epoch(
+        &mut f,
+        first,
+        1,
+        &[],
+        MembershipAction::SetRole {
+            member,
+            role: Role::Member,
+        },
+    );
+    let fresh = append(&mut f, second, 2, [10; 32], None);
+    for expected in [first, second] {
+        assert_eq!(
+            auto_pair(&mut f, &a, &b, false).await,
+            (
+                SyncStep::OfferedClosure(expected),
+                AutoServed::ReceivedClosure(expected)
+            )
+        );
+        f.b = EpochStore::open(&f._dir.path().join("b.db"), &[42; 32], group).unwrap();
+    }
+    assert_eq!(
+        auto_pair(&mut f, &a, &b, false).await,
+        (
+            SyncStep::Batch(vec![fresh.id]),
+            AutoServed::Existing(Served::Batch(vec![fresh.id]))
+        )
+    );
+    assert_eq!(
+        auto_pair(&mut f, &a, &b, false).await,
+        (
+            SyncStep::Batch(vec![]),
+            AutoServed::Existing(Served::Batch(vec![]))
+        )
+    );
+    assert_eq!(
+        f.a.ledger().unwrap().projection().unwrap(),
+        f.b.ledger().unwrap().projection().unwrap()
+    );
+    tokio::join!(a.close(), b.close());
+}
+
+#[tokio::test]
+async fn v3_behind_peer_pulls_then_defers_if_remote_is_unfinalized() {
+    let mut f = Fixture::new();
+    let (a, b) = tokio::join!(endpoint(), endpoint());
+    let group = f.group;
+    let member = member_id(&f.member.verifying_key().to_bytes());
+    let event = EpochEvent::from_wire(&queued(&mut f)[0].wire).unwrap();
+    let first = close_epoch(
+        &mut f,
+        group,
+        0,
+        &[event],
+        MembershipAction::SetRole {
+            member,
+            role: Role::Viewer,
+        },
+    );
+    assert_eq!(
+        auto_pair(&mut f, &a, &b, true).await,
+        (
+            SyncStep::PulledClosure(first),
+            AutoServed::Existing(Served::Closure { previous: group })
+        )
+    );
+    // A knows the next commit but hasn't finalized its inventory.
+    let pending = MembershipCommit::sign(
+        MembershipBody {
+            group,
+            previous: first,
+            epoch: 2,
+            sealed_events: epoch_seal(group, first, 1, &[]).unwrap(),
+            action: MembershipAction::SetRole {
+                member,
+                role: Role::Member,
+            },
+        },
+        &f.owner,
+    )
+    .unwrap();
+    f.a.ingest_membership_wire(&pending.to_wire().unwrap())
+        .unwrap();
+    assert_eq!(
+        auto_pair(&mut f, &a, &b, true).await,
+        (SyncStep::Deferred, AutoServed::Deferred)
+    );
+    assert_eq!(f.b.ledger().unwrap().applied_head(), first);
+    f.a.finalize(pending.id, &[]).unwrap();
+    assert_eq!(
+        auto_pair(&mut f, &a, &b, true).await,
+        (
+            SyncStep::PulledClosure(pending.id),
+            AutoServed::Existing(Served::Closure { previous: first })
+        )
+    );
+    tokio::join!(a.close(), b.close());
+}
+
+fn target(ep: &Endpoint, key: &SigningKey) -> PeerTarget {
+    let addr = ep
+        .bound_sockets()
+        .into_iter()
+        .find(|x| x.ip().is_loopback())
+        .unwrap();
+    PeerTarget {
+        address: EndpointAddr::new(ep.id()).with_ip_addr(addr),
+        member: member_id(&key.verifying_key().to_bytes()),
+    }
+}
+
+#[tokio::test]
+async fn scheduler_dials_two_provisioned_peers_and_tracks_durable_receipts() {
+    let third_key = SigningKey::from_bytes(&[3; 32]);
+    let mut f = Fixture::with_extra(Some(&third_key));
+    let mut third = EpochStore::create(
+        &f._dir.path().join("c.db"),
+        &[43; 32],
+        f.group,
+        &f.genesis_wire,
+    )
+    .unwrap();
+    let (a, b, c) = tokio::join!(endpoint(), endpoint(), endpoint());
+    let mut driver =
+        PeerScheduler::new(vec![target(&b, &f.member), target(&c, &third_key)]).unwrap();
+    let responder_b = PeerScheduler::new(vec![target(&a, &f.owner)]).unwrap();
+    let responder_c = PeerScheduler::new(vec![target(&a, &f.owner)]).unwrap();
+    let (status, received) = tokio::join!(driver.run_next_due(&a, &mut f.a, &f.owner), async {
+        let conn = b.accept().await.unwrap().await.unwrap();
+        let result = responder_b
+            .serve_provisioned(&conn, &mut f.b, &f.member)
+            .await;
+        conn.closed().await;
+        result
+    });
+    let status = status.unwrap();
+    assert_eq!(status.endpoint, b.id());
+    assert_eq!(status.last_result, Some(Ok(SyncStep::Batch(vec![f.event]))));
+    assert_eq!(
+        received.unwrap(),
+        AutoServed::Existing(Served::Batch(vec![f.event]))
+    );
+    let (status, received) = tokio::join!(driver.run_next_due(&a, &mut f.a, &f.owner), async {
+        let conn = c.accept().await.unwrap().await.unwrap();
+        let result = responder_c
+            .serve_provisioned(&conn, &mut third, &third_key)
+            .await;
+        conn.closed().await;
+        result
+    });
+    let status = status.unwrap();
+    assert_eq!(status.endpoint, c.id());
+    assert_eq!(status.last_result, Some(Ok(SyncStep::Batch(vec![f.event]))));
+    assert_eq!(
+        received.unwrap(),
+        AutoServed::Existing(Served::Batch(vec![f.event]))
+    );
+    assert!(driver.statuses().all(|s| s.consecutive_failures == 0));
+    assert_eq!(
+        f.a.ledger().unwrap().projection().unwrap(),
+        f.b.ledger().unwrap().projection().unwrap()
+    );
+    assert_eq!(
+        f.a.ledger().unwrap().projection().unwrap(),
+        third.ledger().unwrap().projection().unwrap()
+    );
+    assert!(queued(&mut f).is_empty());
+    assert!(f
+        .a
+        .outbox(
+            member_id(&f.owner.verifying_key().to_bytes()),
+            member_id(&third_key.verifying_key().to_bytes()),
+            1
+        )
+        .unwrap()
+        .is_empty());
+    tokio::join!(a.close(), b.close(), c.close());
+}
+
+#[tokio::test]
+async fn scheduler_rejects_unprovisioned_inbound_and_does_not_dial_removed_member() {
+    let mut f = Fixture::new();
+    let (a, b) = tokio::join!(endpoint(), endpoint());
+    let (left, right) = pair_for(&a, &b, AUTO_ALPN).await;
+    let responder = PeerScheduler::new(vec![]).unwrap();
+    let (sent, received) = tokio::join!(
+        auto_step(&left, &mut f.a, &f.owner, pin(&b, &f.member)),
+        responder.serve_provisioned(&right, &mut f.b, &f.member)
+    );
+    assert!(sent.is_err());
+    assert_eq!(received, Err(NetworkError::PeerPin));
+    let group = f.group;
+    let member = member_id(&f.member.verifying_key().to_bytes());
+    let event = EpochEvent::from_wire(&queued(&mut f)[0].wire).unwrap();
+    close_epoch(
+        &mut f,
+        group,
+        0,
+        &[event],
+        MembershipAction::Remove { member },
+    );
+    let mut driver = PeerScheduler::new(vec![target(&b, &f.member)]).unwrap();
+    let status = driver.run_next_due(&a, &mut f.a, &f.owner).await.unwrap();
+    assert_eq!(status.last_result, Some(Err(NetworkError::PeerPin)));
+    assert_eq!(status.consecutive_failures, 1);
+    assert!(driver.run_next_due(&a, &mut f.a, &f.owner).await.is_none());
+    tokio::join!(a.close(), b.close());
+}
+
+#[tokio::test]
+async fn scheduler_unreachable_peer_does_not_block_next_due_peer() {
+    let extra = SigningKey::from_bytes(&[3; 32]);
+    let mut f = Fixture::with_extra(Some(&extra));
+    let (a, b) = tokio::join!(endpoint(), endpoint());
+    // Known group member but no address/relay/discovery information. The
+    // minimal endpoint either fails immediately or hits the bounded dial timeout.
+    let unavailable = PeerTarget {
+        address: EndpointAddr::new(iroh::SecretKey::from_bytes(&[71; 32]).public()),
+        member: member_id(&extra.verifying_key().to_bytes()),
+    };
+    let offline_endpoint = unavailable.address.id;
+    let mut driver = PeerScheduler::new(vec![unavailable, target(&b, &f.member)]).unwrap();
+    let fail = driver.run_next_due(&a, &mut f.a, &f.owner).await.unwrap();
+    assert_eq!(fail.endpoint, offline_endpoint);
+    assert!(matches!(
+        fail.last_result,
+        Some(Err(NetworkError::Transport | NetworkError::Deadline))
+    ));
+    assert_eq!(fail.consecutive_failures, 1);
+    let responder = PeerScheduler::new(vec![target(&a, &f.owner)]).unwrap();
+    let (status, received) = tokio::join!(driver.run_next_due(&a, &mut f.a, &f.owner), async {
+        let conn = b.accept().await.unwrap().await.unwrap();
+        let result = responder
+            .serve_provisioned(&conn, &mut f.b, &f.member)
+            .await;
+        conn.closed().await;
+        result
+    });
+    assert_eq!(
+        status.unwrap().last_result,
+        Some(Ok(SyncStep::Batch(vec![f.event])))
+    );
+    assert_eq!(
+        received.unwrap(),
+        AutoServed::Existing(Served::Batch(vec![f.event]))
+    );
+    assert_eq!(
+        f.a.ledger().unwrap().projection().unwrap(),
+        f.b.ledger().unwrap().projection().unwrap()
+    );
     tokio::join!(a.close(), b.close());
 }
