@@ -721,3 +721,326 @@ fn outbox_count_cap_is_enforced_even_for_unbounded_request() {
     assert_eq!(batch.len(), expense_store::MAX_OUTBOX_EVENTS);
     assert!(batch.iter().map(|e| e.wire.len()).sum::<usize>() <= expense_store::MAX_OUTBOX_BYTES);
 }
+
+#[test]
+fn historical_catchup_recovers_multiple_epochs_and_resumes_after_restart() {
+    use expense_store::{CatchupStatus, ClosureBundle};
+    let a_dir = Temp::new();
+    let b_dir = Temp::new();
+    let f = Fixture::new();
+    let owner = f.genesis.body.owner;
+    let mut a = f.create(&a_dir);
+    let mut b = f.create(&b_dir);
+    let original = f.event(1, None);
+    let excluded = f.event(2, None);
+    ingest(&mut a, &original);
+    ingest(&mut b, &excluded);
+    let c1 = f.viewer(std::slice::from_ref(&original));
+    membership(&mut a, &c1);
+    a.finalize(c1.id, std::slice::from_ref(&original)).unwrap();
+    let mut body = original.body.clone();
+    body.epoch = 1;
+    body.kind = Kind::CorrectSealed;
+    body.parents = vec![original.id];
+    let payload = body.payload.as_mut().unwrap();
+    payload.amount = 140;
+    payload.paid.values_mut().for_each(|n| *n = 140);
+    payload.shares.values_mut().for_each(|n| *n = 140);
+    let corrected = EpochEvent::sign(c1.id, body, &f.owner).unwrap();
+    let c2 = f.change(
+        c1.id,
+        1,
+        std::slice::from_ref(&corrected),
+        MembershipAction::SetRole {
+            member: f.member,
+            role: Role::Member,
+        },
+    );
+    membership(&mut a, &c2);
+    a.finalize(c2.id, std::slice::from_ref(&corrected)).unwrap();
+    let c3 = f.change(
+        c2.id,
+        2,
+        &[],
+        MembershipAction::SetRole {
+            member: f.member,
+            role: Role::Viewer,
+        },
+    );
+    membership(&mut a, &c3);
+    a.finalize(c3.id, &[]).unwrap();
+    // Source reconstructs every union of committed inventory from disk.
+    drop(a);
+    let mut a = f.open(&a_dir);
+    let first = a
+        .export_catchup(owner, f.member, f.genesis.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ClosureBundle::from_wire(&first).unwrap().events,
+        vec![original]
+    );
+    let second = a.export_catchup(owner, f.member, c1.id).unwrap().unwrap();
+    let third = a.export_catchup(owner, f.member, c2.id).unwrap().unwrap();
+    assert!(matches!(
+        b.apply_catchup(&second),
+        Err(StoreError::Ledger(LedgerError::MissingMembershipParent))
+    ));
+    let CatchupStatus::Applied(report) = b.apply_catchup(&first).unwrap() else {
+        panic!("expected application")
+    };
+    assert_eq!(report.omitted, vec![excluded.id]);
+    assert!(b.quarantine().unwrap().contains_key(&excluded.id));
+    drop(b);
+    let mut b = f.open(&b_dir);
+    let count = b_dir.count();
+    assert_eq!(b.apply_catchup(&first).unwrap(), CatchupStatus::Duplicate);
+    assert_eq!(b_dir.count(), count);
+    assert!(matches!(
+        b.apply_catchup(&second).unwrap(),
+        CatchupStatus::Applied(_)
+    ));
+    assert!(matches!(
+        b.apply_catchup(&third).unwrap(),
+        CatchupStatus::Applied(_)
+    ));
+    assert!(a.export_catchup(owner, f.member, c3.id).unwrap().is_none());
+    assert_eq!(
+        b.ledger().unwrap().projection().unwrap(),
+        a.ledger().unwrap().projection().unwrap()
+    );
+    assert_eq!(
+        b.ledger().unwrap().projection().unwrap().balances["EUR"][&hex_id(&f.member)],
+        -140
+    );
+    assert!(b.outbox(owner, f.member, 9).unwrap().is_empty());
+    assert_eq!(
+        b.export_catchup(owner, f.member, c1.id).unwrap().unwrap(),
+        second
+    );
+}
+
+#[test]
+fn valid_commit_with_bad_inventory_freezes_until_retry_and_never_partially_applies() {
+    use expense_store::{CatchupStatus, ClosureBundle};
+    let t = Temp::new();
+    let f = Fixture::new();
+    let mut s = f.create(&t);
+    let e = f.event(1, None);
+    let c = f.viewer(std::slice::from_ref(&e));
+    let good = ClosureBundle {
+        commit: c.clone(),
+        events: vec![e.clone()],
+    }
+    .to_wire()
+    .unwrap();
+    let wrong = ClosureBundle {
+        commit: c,
+        events: vec![],
+    }
+    .to_wire()
+    .unwrap();
+    assert!(s.apply_catchup(&wrong).is_err());
+    frozen(&s);
+    assert_eq!(t.count(), 1);
+    drop(s);
+    let mut s = f.open(&t);
+    frozen(&s);
+    let mut tampered = good.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    assert!(s.apply_catchup(&tampered).is_err());
+    assert_eq!(t.count(), 1);
+    assert!(matches!(
+        s.apply_catchup(&good).unwrap(),
+        CatchupStatus::Applied(_)
+    ));
+    assert_eq!(t.count(), 3);
+    assert_eq!(
+        s.ledger().unwrap().projection().unwrap().balances["EUR"][&hex_id(&f.member)],
+        -100
+    );
+    assert!(s.apply_catchup(&tampered).is_err());
+    assert_eq!(t.count(), 3);
+    assert_eq!(s.apply_catchup(&good).unwrap(), CatchupStatus::Duplicate);
+}
+
+#[test]
+fn historical_bundle_sibling_fork_freezes_even_if_inventory_missing() {
+    use expense_store::ClosureBundle;
+    let t = Temp::new();
+    let f = Fixture::new();
+    let mut s = f.create(&t);
+    let a = f.viewer(&[]);
+    let b = f.remove(&[]);
+    let a = ClosureBundle {
+        commit: a,
+        events: vec![],
+    }
+    .to_wire()
+    .unwrap();
+    let mut b = ClosureBundle {
+        commit: b,
+        events: vec![],
+    }
+    .to_wire()
+    .unwrap();
+    s.apply_catchup(&a).unwrap();
+    b.truncate(b.len() - 4); // valid signed commit, missing count
+    assert!(matches!(
+        s.apply_catchup(&b),
+        Err(StoreError::Ledger(LedgerError::MembershipFork))
+    ));
+    drop(s);
+    let mut s = f.open(&t);
+    assert_eq!(
+        s.ledger().unwrap().projection(),
+        Err(LedgerError::MembershipFork)
+    );
+    assert!(s
+        .export_catchup(f.genesis.body.owner, f.member, f.genesis.id)
+        .is_err());
+    assert_eq!(t.count(), 3);
+}
+
+#[test]
+fn current_member_export_policy_and_new_member_bootstrap() {
+    use expense_store::ClosureBundle;
+    let t = Temp::new();
+    let r = Temp::new();
+    let f = Fixture::new();
+    let owner = f.genesis.body.owner;
+    let new = SigningKey::from_bytes(&[3; 32]);
+    let new_member = Member::from_key(&new.verifying_key(), Role::Member);
+    let new_id = new_member.id();
+    let mut s = f.create(&t);
+    let e = f.event(1, None);
+    let remove = f.remove(std::slice::from_ref(&e));
+    membership(&mut s, &remove);
+    s.finalize(remove.id, &[e]).unwrap();
+    assert!(s.export_catchup(owner, f.member, f.genesis.id).is_err());
+    assert!(s.export_catchup(owner, new_id, f.genesis.id).is_err());
+    let history = s.ledger().unwrap().history();
+    let invite = history.invite(new_member, &f.owner).unwrap();
+    let action = history.accept_invitation(&invite, &new).unwrap();
+    let add = f.change(remove.id, 1, &[], action);
+    membership(&mut s, &add);
+    assert!(s.export_catchup(owner, new_id, f.genesis.id).is_err());
+    s.finalize(add.id, &[]).unwrap();
+    let first = s
+        .export_catchup(owner, new_id, f.genesis.id)
+        .unwrap()
+        .unwrap();
+    let second = s.export_catchup(owner, new_id, remove.id).unwrap().unwrap();
+    assert_eq!(ClosureBundle::from_wire(&second).unwrap().events.len(), 0);
+    let mut recipient = f.create(&r);
+    recipient.apply_catchup(&first).unwrap();
+    recipient.apply_catchup(&second).unwrap();
+    assert_eq!(
+        recipient.ledger().unwrap().projection().unwrap(),
+        s.ledger().unwrap().projection().unwrap()
+    );
+    assert!(recipient
+        .ledger()
+        .unwrap()
+        .history()
+        .current()
+        .unwrap()
+        .roster
+        .contains_key(&new_id));
+    assert!(s.export_catchup(owner, f.member, f.genesis.id).is_err());
+    assert!(s.export_catchup(owner, new_id, [9; 32]).is_err());
+}
+
+#[test]
+fn catchup_wire_bounds_canonical_order_and_wrong_group_rejection() {
+    use expense_store::{ClosureBundle, MAX_CATCHUP_WIRE_BYTES};
+    let t = Temp::new();
+    let f = Fixture::new();
+    let mut s = f.create(&t);
+    let mut events = vec![f.event(1, None), f.event(2, None)];
+    events.sort_by_key(|e| e.id);
+    let c = f.viewer(&events);
+    let package = ClosureBundle {
+        commit: c.clone(),
+        events: events.clone(),
+    };
+    let wire = package.to_wire().unwrap();
+    assert_eq!(ClosureBundle::from_wire(&wire).unwrap(), package);
+    for n in 0..wire.len() {
+        assert!(ClosureBundle::from_wire(&wire[..n]).is_err());
+    }
+    let mut extra = wire.clone();
+    extra.push(0);
+    assert!(ClosureBundle::from_wire(&extra).is_err());
+    let mut reversed = events.clone();
+    reversed.reverse();
+    assert!(ClosureBundle {
+        commit: c.clone(),
+        events: reversed
+    }
+    .to_wire()
+    .is_err());
+    assert!(ClosureBundle {
+        commit: c,
+        events: vec![events[0].clone(), events[0].clone()]
+    }
+    .to_wire()
+    .is_err());
+    assert!(matches!(
+        ClosureBundle::from_wire(&vec![0; MAX_CATCHUP_WIRE_BYTES + 1]),
+        Err(StoreError::ResourceLimit)
+    ));
+    let mut other_body = f.genesis.body.clone();
+    other_body.nonce = [8; 32];
+    let other = Genesis::sign(other_body, &f.owner).unwrap();
+    let mut b = package.commit.body;
+    b.group = other.id;
+    b.previous = other.id;
+    let wrong = MembershipCommit::sign(b, &f.owner).unwrap();
+    let wrong = ClosureBundle {
+        commit: wrong,
+        events: vec![],
+    }
+    .to_wire()
+    .unwrap();
+    assert!(matches!(
+        s.apply_catchup(&wrong),
+        Err(StoreError::Ledger(LedgerError::WrongGroup))
+    ));
+    assert_eq!(t.count(), 0);
+    assert!(s.ledger().unwrap().projection().is_ok());
+}
+
+#[test]
+fn failed_catchup_finalization_is_restart_retryable() {
+    use expense_store::{CatchupStatus, ClosureBundle};
+    let t = Temp::new();
+    let f = Fixture::new();
+    let mut s = f.create(&t);
+    let e = f.event(1, None);
+    let c = f.viewer(std::slice::from_ref(&e));
+    let wire = ClosureBundle {
+        commit: c,
+        events: vec![e],
+    }
+    .to_wire()
+    .unwrap();
+    let db = Connection::open(t.db()).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_inventory BEFORE INSERT ON records WHEN NEW.seq=3 BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;").unwrap();
+    assert!(s.apply_catchup(&wire).is_err());
+    assert_eq!(t.count(), 1);
+    frozen(&s);
+    drop(s);
+    db.execute_batch("DROP TRIGGER fail_inventory").unwrap();
+    let mut s = f.open(&t);
+    frozen(&s);
+    assert!(matches!(
+        s.apply_catchup(&wire).unwrap(),
+        CatchupStatus::Applied(_)
+    ));
+    assert_eq!(t.count(), 3);
+    assert_eq!(
+        f.open(&t).ledger().unwrap().projection().unwrap(),
+        s.ledger().unwrap().projection().unwrap()
+    );
+}

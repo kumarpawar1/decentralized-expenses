@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Experimental atomic epoch journal. Not a network protocol or E2EE layer.
-use super::{Format, Journal, Result, StoreError};
+use super::{catchup, Format, Journal, Result, StoreError};
 use expense_ledger::{
     DeliveryBody, DeliveryReceipt, EpochEvent, EpochLedger, FinalizeReport, Genesis, Id,
     IngestReport, LedgerError, MembershipCommit, MembershipStatus, Status,
@@ -9,6 +9,7 @@ use expense_ledger::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    sync::Arc,
 };
 
 pub const MAX_EPOCH_JOURNAL_RECORDS: u64 = 200_000;
@@ -30,6 +31,12 @@ const SEALED_EVENT: u8 = 3;
 const RECEIPT: u8 = 4;
 
 #[derive(Clone)]
+struct ArchivedClosure {
+    commit: Id,
+    events: Arc<[EpochEvent]>,
+}
+
+#[derive(Clone)]
 struct State {
     group: Id,
     ledger: EpochLedger,
@@ -39,6 +46,9 @@ struct State {
     delivery_order: Vec<Id>,
     accepted: BTreeSet<Id>,
     delivered: BTreeMap<(Id, Id), BTreeSet<Id>>,
+    // The exact finalized inventory from the existing journal, indexed by
+    // its previous membership head; shared when staging a candidate state.
+    closed: BTreeMap<Id, ArchivedClosure>,
 }
 impl State {
     fn new(genesis: &[u8], group: Id) -> Result<Self> {
@@ -50,6 +60,7 @@ impl State {
             delivery_order: Vec::new(),
             accepted: BTreeSet::new(),
             delivered: BTreeMap::new(),
+            closed: BTreeMap::new(),
         })
     }
     fn event(&mut self, wire: &[u8]) -> Result<IngestReport> {
@@ -136,7 +147,21 @@ impl State {
         }
     }
     fn finalize(&mut self, id: Id, events: &[EpochEvent]) -> Result<FinalizeReport> {
+        let previous = self.ledger.applied_head();
         let report = self.ledger.finalize(id, events)?;
+        if self
+            .closed
+            .insert(
+                previous,
+                ArchivedClosure {
+                    commit: id,
+                    events: Arc::from(events),
+                },
+            )
+            .is_some()
+        {
+            return Err(StoreError::Corrupt);
+        }
         for omitted in &report.omitted {
             let wire = self.observed.remove(omitted).ok_or(StoreError::Corrupt)?;
             self.quarantine.insert(*omitted, wire);
@@ -217,6 +242,12 @@ pub struct QueuedEvent {
     pub wire: Vec<u8>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CatchupStatus {
+    Applied(FinalizeReport),
+    Duplicate,
+}
+
 /// Durable membership-aware single-group ledger. No automatic migration
 /// from the legacy Store. The caller supplies the device key and group pin.
 pub struct EpochStore {
@@ -261,6 +292,60 @@ impl EpochStore {
         self.journal.ready()?;
         Ok(&self.state.quarantine)
     }
+    /// Export exactly one successive closure for a current member pair.
+    /// The caller must authorize the actual transport identities and encrypt
+    /// the package. None means the requested head equals our applied head,
+    /// not proof that no newer membership exists on another replica.
+    pub fn export_catchup(
+        &mut self,
+        sender: Id,
+        recipient: Id,
+        previous: Id,
+    ) -> Result<Option<Vec<u8>>> {
+        self.journal.ready()?;
+        self.state.active_pair(sender, recipient)?;
+        self.journal.append(&[], MAX_EPOCH_JOURNAL_RECORDS)?;
+        if previous == self.state.ledger.applied_head() {
+            return Ok(None);
+        }
+        let archive = self
+            .state
+            .closed
+            .get(&previous)
+            .ok_or(LedgerError::MissingMembershipParent)?;
+        let commit = self
+            .state
+            .ledger
+            .history()
+            .commit(archive.commit)
+            .ok_or(StoreError::Corrupt)?;
+        Ok(Some(catchup::encode(commit, &archive.events)?))
+    }
+
+    /// Learn the signed transition first, then validate/finalize its exact
+    /// inventory. A valid commit with a bad inventory deliberately freezes
+    /// the ledger until retry. Each successful closure is committed atomically.
+    /// Duplicate fully applied bundles do not write additional journal rows.
+    pub fn apply_catchup(&mut self, wire: &[u8]) -> Result<CatchupStatus> {
+        self.journal.ready()?;
+        let (commit_wire, rest) = catchup::split_commit(wire)?;
+        let commit = MembershipCommit::from_wire(commit_wire)?;
+        let status = self.ingest_membership_wire(commit_wire)?;
+        if status == MembershipStatus::ForkDetected {
+            return Err(LedgerError::MembershipFork.into());
+        }
+        let events = catchup::decode_events(rest)?;
+        if let Some(archive) = self.state.closed.get(&commit.body.previous) {
+            if archive.commit != commit.id || archive.events.as_ref() != events {
+                return Err(LedgerError::InvalidId.into());
+            }
+            return Ok(CatchupStatus::Duplicate);
+        }
+        // This verifies the signed seal, all event signatures, membership,
+        // dependency topology and financial invariants against the sealed base.
+        Ok(CatchupStatus::Applied(self.finalize(commit.id, &events)?))
+    }
+
     /// Read the next bounded retry batch for a current member pair.
     /// No dequeue on read: retry until a signed receipt is durably recorded.
     /// The caller must authenticate the transport endpoint before sending.

@@ -72,3 +72,11 @@ group/head/sender/recipient/event receipts, pair-specific acknowledgement
 replay, membership freeze and stale-handle checks. Actual connection
 scheduling, backoff, control/closure synchronization, multi-device
 identity, private network authorization, E2EE and recovery remain open.
+
+Phase 2 thirteenth slice: historical catch-up from exact finalized journal
+inventories; bounded canonical closure packages, signed membership-first
+admission, atomic replay, duplicate/resume handling, fork freeze, current
+member export authorization and new-member bootstrap. Full history sharing
+for current members is the prototype policy. Remaining: authenticated
+head exchange, chunked/resumable transport, encrypted peer sessions,
+network scheduler, group key management and recovery.

@@ -104,13 +104,63 @@ their causal dependencies activate; rejected events are never queued.
 - When a validated closure finalizes, delivery bookkeeping for the closed
   epoch is cleared. Included envelopes remain in the authenticated closure
   and omitted arrivals remain quarantined. Old receipts cannot acknowledge
-  new epochs; closure/membership catch-up, historical transfer and durable
-  control-message delivery remain separate work. The outbox alone cannot
-  synchronize a newly joined or out-of-date peer.
+  new epochs. Use the historical catch-up protocol below for finalized
+  inventories; the open-epoch outbox alone cannot synchronize a newly
+  joined or out-of-date peer.
 - Receipts count toward the existing 200,000-record quota; no compaction
   or receipt batching yet. The receipt tag extends the experimental v2
   journal. Old binaries fail closed on encountering it; no downgrade or
   wire capability negotiation is implemented. No new dependencies.
+
+## Historical catch-up (experimental)
+
+The existing v2 journal already stores each exact finalized inventory.
+The store reconstructs a read-only archive indexed by the previous membership
+head during authenticated journal replay. No new schema or separate copy on
+disk is needed. Staged states share immutable archives via reference counts;
+the in-memory typed event archive adds memory overhead.
+
+- An up-to-date replica calls `export_catchup(sender, recipient, previous)`
+  for one successive closure. Both identities must be distinct current
+  members on an unforked, ready source, and the persisted head is checked
+  for stale writers. A requested unknown head is rejected, not substituted
+  with a snapshot. Returning no bundle only means the requested head equals
+  the source's applied head, not proof it is globally latest.
+- The prototype's history-sharing policy is full finalized history for
+  current members, **including newly admitted members**. A new member
+  must be informed before joining; future per-history access policies would
+  require a different financial/bootstrap design. Former members never
+  qualify on an up-to-date source. A source unaware of removal cannot
+  enforce that revocation. No actual endpoint authentication, historical
+  confidentiality or key distribution is implemented yet. Do not send
+  bundles over an unencrypted or unauthenticated transport.
+- Each bounded bundle carries the canonical signed membership commit and
+  the full sorted unique signed event inventory; counts/lengths and
+  trailing bytes are checked. Maximum 4,096 events and 16 MiB of envelope
+  bytes per closure, plus bounded framing (see MAX_CATCHUP_WIRE_BYTES).
+  Structural decoding is not signature verification.
+- `apply_catchup(wire)` learns and persists the authenticated membership
+  transition first. It then verifies and atomically finalizes the exact
+  supplied inventory using the existing ledger: signed seal digest, group,
+  epoch, historical roles, event signatures, causal dependencies and
+  conserved projection. A valid commit with missing or corrupted inventory
+  leaves the receiving ledger frozen across restart. A valid sibling
+  freezes the fork even if its inventory is missing. Unknown parents are
+  retryable; already finalized identical bundles are idempotent and do not
+  add journal rows. Locally observed omitted events remain in quarantine.
+- Receiving stores require an independently pinned authenticated genesis;
+  the catch-up API never trusts a peer's purported balance snapshot.
+  Multiple missed closures are applied one at a time in chain order; after
+  restart the persisted applied head is the cursor. The caller must acquire
+  the latest authenticated membership commitment and compare the resulting
+  head before publishing a caught-up state. A peer can withhold newer
+  commits; global freshness and end-to-end session authentication are not
+  solved by signed individual packages.
+- The complete package must fit in memory; partial downloads are not
+  persisted. Chunking, resumable transfer, connection scheduling, fork
+  gossip and capability negotiation are still future transport work.
+  Sender/recipient identities are an API gate, not a remote access control
+  service. Never export raw SQLite files to peers.
 
 ## Verification and limitations
 

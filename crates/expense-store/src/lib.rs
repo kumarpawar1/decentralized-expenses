@@ -130,7 +130,9 @@ fn head_bytes(seq: u64, hash: Id) -> [u8; 40] {
     b
 }
 
+mod catchup;
 mod epoch_store;
+pub use catchup::{ClosureBundle, MAX_CATCHUP_WIRE_BYTES};
 pub use epoch_store::*;
 
 #[derive(Clone, Copy)]
