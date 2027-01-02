@@ -15,6 +15,8 @@ use std::time::Duration;
 
 mod sync;
 pub use sync::*;
+mod scheduler;
+pub use scheduler::*;
 
 pub const ALPN: &[u8] = b"decentralized-expenses/epoch-push/v1";
 const EXPORTER: &[u8] = b"EXPORTER-decentralized-expenses-peer-v1";
