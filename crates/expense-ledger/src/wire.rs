@@ -226,6 +226,7 @@ pub(crate) fn decode_event_body(original: &[u8]) -> Result<EventBody> {
         3 => Kind::Resolve,
         4 => Kind::ProposeSettlement,
         5 => Kind::ConfirmSettlement,
+        6 => Kind::CorrectSealed,
         _ => return Err(LedgerError::InvalidWire),
     };
     let n = r.count(MAX_PARENTS)?;

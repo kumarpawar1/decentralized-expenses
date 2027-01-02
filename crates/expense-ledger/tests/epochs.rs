@@ -397,3 +397,219 @@ fn active_recipient_can_confirm_pre_removal_payment_once() {
     assert_eq!(balance.balances["EUR"][&hex_id(&id(&f.member))], -600);
     assert_eq!(balance.settlements.len(), 1);
 }
+
+fn correction(
+    f: &Fixture,
+    head: Id,
+    epoch: u64,
+    original: &EpochEvent,
+    mut parents: Vec<Id>,
+    amount: Option<i64>,
+    author: &SigningKey,
+) -> EpochEvent {
+    parents.sort();
+    let mut body = original.body.clone();
+    body.epoch = epoch;
+    body.author = id(author);
+    body.kind = Kind::CorrectSealed;
+    body.parents = parents;
+    body.payload = amount.map(|amount| {
+        let mut payload = original.body.payload.clone().unwrap();
+        payload.amount = amount;
+        payload.paid = Allocation::from([(hex_id(&id(&f.owner)), amount)]);
+        payload.shares = Allocation::from([(hex_id(&id(&f.member)), amount)]);
+        payload
+    });
+    EpochEvent::sign(head, body, author).unwrap()
+}
+
+#[test]
+fn explicit_correction_replaces_balance_and_legacy_wire_stays_isolated() {
+    let f = Fixture::new();
+    let mut l = f.ledger();
+    let e = f.expense(f.genesis.id, 0, 1, 1000, &f.member, id(&f.member));
+    let join = f.add(&l, std::slice::from_ref(&e));
+    l.ingest_membership(join.clone()).unwrap();
+    l.finalize(join.id, std::slice::from_ref(&e)).unwrap();
+    let c = correction(&f, join.id, 1, &e, vec![e.id], Some(1200), &f.owner);
+    let sealed = l.sealed_projection().unwrap();
+    assert_eq!(
+        l.ingest_wire(&c.to_wire().unwrap()).unwrap().status,
+        Status::Accepted
+    );
+    assert_eq!(l.ingest(c.clone()).unwrap().status, Status::Duplicate);
+    assert_eq!(l.sealed_projection().unwrap(), sealed);
+    assert_eq!(
+        l.projection().unwrap().balances["EUR"][&hex_id(&id(&f.member))],
+        -1200
+    );
+    assert_eq!(l.projection().unwrap().expenses[0].selected, Some(c.id));
+    assert_eq!(l.inventory().unwrap().len(), 2);
+    let mut legacy = c.body.clone();
+    legacy.epoch = 0;
+    assert!(Event::sign(legacy, &f.owner).is_err());
+    let mut changed = c.clone();
+    changed.signature[0] ^= 1;
+    assert_eq!(l.ingest(changed), Err(LedgerError::InvalidSignature));
+    let remove_new = f.commit(
+        &l,
+        MembershipAction::Remove { member: id(&f.new) },
+        std::slice::from_ref(&c),
+    );
+    l.ingest_membership(remove_new.clone()).unwrap();
+    l.finalize(remove_new.id, std::slice::from_ref(&c)).unwrap();
+    assert_eq!(
+        l.sealed_projection().unwrap().balances["EUR"][&hex_id(&id(&f.member))],
+        -1200
+    );
+    let stale_base = correction(&f, remove_new.id, 2, &e, vec![e.id], Some(2100), &f.owner);
+    assert_eq!(l.ingest(stale_base), Err(LedgerError::InvalidParents));
+    let void = correction(&f, remove_new.id, 2, &e, vec![c.id], None, &f.owner);
+    l.ingest(void).unwrap();
+    assert_eq!(l.projection().unwrap().expenses[0].payload, None);
+    assert_eq!(
+        l.projection()
+            .unwrap()
+            .balances
+            .values()
+            .flat_map(|b| b.values())
+            .sum::<i128>(),
+        0
+    );
+    assert!(l
+        .projection()
+        .unwrap()
+        .balances
+        .values()
+        .flat_map(|b| b.values())
+        .all(|n| *n == 0));
+}
+
+#[test]
+fn competing_corrections_and_concurrent_resolutions_keep_sealed_amount() {
+    let f = Fixture::new();
+    let mut a = f.ledger();
+    let mut b = f.ledger();
+    let e = f.expense(f.genesis.id, 0, 1, 1000, &f.member, id(&f.member));
+    let join = f.add(&a, std::slice::from_ref(&e));
+    for l in [&mut a, &mut b] {
+        l.ingest_membership(join.clone()).unwrap();
+        l.finalize(join.id, std::slice::from_ref(&e)).unwrap();
+    }
+    let left = correction(&f, join.id, 1, &e, vec![e.id], Some(1100), &f.owner);
+    let right = correction(&f, join.id, 1, &e, vec![e.id], None, &f.owner);
+    let resolve_a = correction(
+        &f,
+        join.id,
+        1,
+        &e,
+        vec![left.id, right.id],
+        Some(1300),
+        &f.owner,
+    );
+    let resolve_b = correction(
+        &f,
+        join.id,
+        1,
+        &e,
+        vec![left.id, right.id],
+        Some(1400),
+        &f.owner,
+    );
+    for event in [&left, &right, &resolve_a, &resolve_b] {
+        a.ingest(event.clone()).unwrap();
+    }
+    assert_eq!(b.ingest(resolve_b.clone()).unwrap().status, Status::Pending);
+    for event in [&resolve_a, &right, &left] {
+        b.ingest(event.clone()).unwrap();
+    }
+    assert_eq!(a.projection().unwrap(), b.projection().unwrap());
+    assert!(a.projection().unwrap().expenses[0].conflict);
+    assert_eq!(a.projection().unwrap().expenses[0].selected, Some(e.id));
+    assert_eq!(
+        a.projection().unwrap().balances["EUR"][&hex_id(&id(&f.member))],
+        -1000
+    );
+    let done = correction(
+        &f,
+        join.id,
+        1,
+        &e,
+        vec![resolve_a.id, resolve_b.id],
+        Some(1500),
+        &f.owner,
+    );
+    for l in [&mut a, &mut b] {
+        l.ingest(done.clone()).unwrap();
+        assert!(!l.projection().unwrap().expenses[0].conflict);
+        assert_eq!(
+            l.projection().unwrap().balances["EUR"][&hex_id(&id(&f.member))],
+            -1500
+        );
+    }
+    let all = sorted(vec![left, right, resolve_a, resolve_b, done]);
+    let seal = f.commit(&a, MembershipAction::Remove { member: id(&f.new) }, &all);
+    a.ingest_membership(seal.clone()).unwrap();
+    a.finalize(seal.id, &all).unwrap();
+    assert_eq!(
+        a.projection().unwrap().balances["EUR"][&hex_id(&id(&f.member))],
+        -1500
+    );
+}
+
+#[test]
+fn correction_rejects_non_admin_departed_participants_currency_and_open_expense() {
+    let f = Fixture::new();
+    let mut l = f.ledger();
+    let e = f.expense(f.genesis.id, 0, 1, 1000, &f.member, id(&f.member));
+    l.ingest(e.clone()).unwrap();
+    let invalid = correction(&f, f.genesis.id, 0, &e, vec![e.id], None, &f.owner);
+    assert_eq!(l.ingest(invalid), Err(LedgerError::SealedExpense));
+    let join = f.add(&l, std::slice::from_ref(&e));
+    l.ingest_membership(join.clone()).unwrap();
+    l.finalize(join.id, std::slice::from_ref(&e)).unwrap();
+    let non_admin = correction(&f, join.id, 1, &e, vec![e.id], Some(999), &f.member);
+    assert_eq!(l.ingest(non_admin), Err(LedgerError::Forbidden));
+    let c = correction(&f, join.id, 1, &e, vec![e.id], Some(999), &f.owner);
+    let mut body = c.body.clone();
+    body.payload.as_mut().unwrap().currency = "USD".into();
+    assert_eq!(
+        l.ingest(EpochEvent::sign(join.id, body, &f.owner).unwrap()),
+        Err(LedgerError::InvalidPayload)
+    );
+    let remove = f.remove(&l, &[]);
+    l.ingest_membership(remove.clone()).unwrap();
+    l.finalize(remove.id, &[]).unwrap();
+    let void = correction(&f, remove.id, 2, &e, vec![e.id], None, &f.owner);
+    assert_eq!(l.ingest(void), Err(LedgerError::Forbidden));
+    assert_eq!(
+        l.projection().unwrap().balances["EUR"][&hex_id(&id(&f.member))],
+        -1000
+    );
+}
+
+#[test]
+fn rejected_correction_parents_cannot_be_sealed() {
+    let f = Fixture::new();
+    let mut l = f.ledger();
+    let e = f.expense(f.genesis.id, 0, 1, 1000, &f.member, id(&f.member));
+    let other = f.expense(f.genesis.id, 0, 2, 200, &f.member, id(&f.member));
+    let all = sorted(vec![e.clone(), other.clone()]);
+    let join = f.add(&l, &all);
+    l.ingest_membership(join.clone()).unwrap();
+    l.finalize(join.id, &all).unwrap();
+    let bad = correction(&f, join.id, 1, &e, vec![other.id], Some(999), &f.owner);
+    assert_eq!(l.ingest(bad.clone()), Err(LedgerError::InvalidParents));
+    let remove = f.commit(
+        &l,
+        MembershipAction::Remove { member: id(&f.new) },
+        std::slice::from_ref(&bad),
+    );
+    l.ingest_membership(remove.clone()).unwrap();
+    assert_eq!(
+        l.finalize(remove.id, &[bad]),
+        Err(LedgerError::InvalidParents)
+    );
+    assert_eq!(l.applied_head(), join.id);
+    assert_eq!(l.projection(), Err(LedgerError::UnfinalizedEpoch));
+}

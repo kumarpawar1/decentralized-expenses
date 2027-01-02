@@ -182,6 +182,8 @@ pub enum Kind {
     Resolve,
     ProposeSettlement,
     ConfirmSettlement,
+    /// Explicit epoch-aware revision or void of a previously sealed expense.
+    CorrectSealed,
 }
 impl Kind {
     pub(crate) fn is_settlement(self) -> bool {
@@ -195,6 +197,7 @@ impl Kind {
             Self::Resolve => 3,
             Self::ProposeSettlement => 4,
             Self::ConfirmSettlement => 5,
+            Self::CorrectSealed => 6,
         }
     }
 }
@@ -319,6 +322,7 @@ impl EventBody {
         match (self.kind, self.parents.len(), self.payload.is_some()) {
             (Kind::Create, 0, true) | (Kind::Edit, 1, true) | (Kind::Delete, 1, false) => Ok(()),
             (Kind::Resolve, n, _) if n >= 2 => Ok(()),
+            (Kind::CorrectSealed, n, _) if n >= 1 => Ok(()),
             (Kind::ProposeSettlement, 0, true) => self.settlement_parties().map(|_| ()),
             (Kind::ConfirmSettlement, 1, false) => Ok(()),
             _ => Err(LedgerError::InvalidParents),
@@ -327,6 +331,9 @@ impl EventBody {
     pub fn canonical_bytes(&self) -> Result<Vec<u8>> {
         if self.epoch != 0 {
             return Err(LedgerError::InvalidEpoch);
+        }
+        if self.kind == Kind::CorrectSealed {
+            return Err(LedgerError::InvalidPayload);
         }
         self.canonical_epoch_bytes()
     }

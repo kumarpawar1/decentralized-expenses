@@ -51,3 +51,10 @@ previously observed omitted records. Explicit resource caps and no v1
 migration. Next: correction and departed-member settlement policies, durable
 outbox and checkpoint/backup strategy, key rotation and transport. See
 [local store](local-store.md).
+
+Phase 2 tenth slice: explicit signed cross-epoch corrections/voids for active,
+unambiguous finalized expenses; administrator-only with current participants
+and immutable currency, causal resolution with finalized balance fallback,
+legacy-kind isolation and encrypted restart coverage. Departed-member
+corrections and settlement authorization, consent/review, capability
+negotiation, durable outbox and checkpoint/backup remain open.

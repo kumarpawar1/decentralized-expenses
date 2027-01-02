@@ -96,6 +96,9 @@ impl EpochEvent {
             .get(&self.body.author)
             .filter(|m| m.role != Role::Viewer)
             .ok_or(LedgerError::Forbidden)?;
+        if self.body.kind == Kind::CorrectSealed && author.role != Role::Admin {
+            return Err(LedgerError::Forbidden);
+        }
         let bytes = Self::signed_bytes(self.membership_head, &self.body)?;
         if hash(&bytes) != self.id || self.body.parents.contains(&self.id) {
             return Err(LedgerError::InvalidId);
@@ -143,7 +146,7 @@ pub struct EpochLedger {
     history: MembershipHistory,
     applied_head: Id,
     historical_roster: BTreeSet<String>,
-    sealed_expenses: BTreeSet<Id>,
+    sealed_expenses: BTreeMap<Id, SelectedExpense>,
     sealed: Ledger,
     working: Ledger,
     observed: BTreeSet<Id>,
@@ -158,7 +161,7 @@ impl EpochLedger {
             history,
             applied_head: pin,
             historical_roster,
-            sealed_expenses: BTreeSet::new(),
+            sealed_expenses: BTreeMap::new(),
             working: sealed.clone(),
             sealed,
             observed: BTreeSet::new(),
@@ -187,7 +190,7 @@ impl EpochLedger {
     }
     pub fn ingest(&mut self, event: EpochEvent) -> Result<IngestReport> {
         event.validate(self.group, self.ready()?)?;
-        self.validate_against_sealed(&event)?;
+        self.validate_against_sealed(&event, self.ready()?)?;
         let id = event.id;
         let report = self.working.ingest_authenticated(event.into_internal())?;
         self.observed.insert(id);
@@ -197,11 +200,70 @@ impl EpochLedger {
         self.ingest(EpochEvent::from_wire(bytes)?)
     }
 
-    fn validate_against_sealed(&self, event: &EpochEvent) -> Result<()> {
-        // A sealed expense is immutable in this prototype. Reuse of an
-        // earlier expense object ID would also change the old projection.
-        if !event.body.kind.is_settlement() && self.sealed_expenses.contains(&event.body.expense) {
+    /// Last finalized projection, separate from the open epoch's revisions.
+    /// Like current projection, unavailable while membership is suspended.
+    pub fn sealed_projection(&self) -> Result<Projection> {
+        self.ready()?;
+        self.sealed.projection()
+    }
+
+    fn validate_against_sealed(
+        &self,
+        event: &EpochEvent,
+        snapshot: &MembershipSnapshot,
+    ) -> Result<()> {
+        if event.body.kind.is_settlement() {
+            return Ok(());
+        }
+        let baseline = self.sealed_expenses.get(&event.body.expense);
+        if event.body.kind != Kind::CorrectSealed {
+            return if baseline.is_some() {
+                Err(LedgerError::SealedExpense)
+            } else {
+                Ok(())
+            };
+        }
+
+        // Restrict correction to an unambiguous active finalized expense.
+        // Old signed records are never changed; the new revision extends
+        // their causal graph. A void is a signed correction without payload.
+        let baseline = baseline.ok_or(LedgerError::SealedExpense)?;
+        let original = baseline
+            .payload
+            .as_ref()
+            .ok_or(LedgerError::SealedExpense)?;
+        if baseline.heads.len() != 1 || baseline.conflict {
             return Err(LedgerError::SealedExpense);
+        }
+        // Never allow an administrator to remove or alter a departed
+        // member's historical allocation through this correction path.
+        let roster: BTreeSet<_> = snapshot.roster.keys().map(hex_id).collect();
+        if original
+            .paid
+            .keys()
+            .chain(original.shares.keys())
+            .any(|p| !roster.contains(p))
+        {
+            return Err(LedgerError::Forbidden);
+        }
+        if event
+            .body
+            .payload
+            .as_ref()
+            .is_some_and(|p| p.currency != original.currency)
+        {
+            return Err(LedgerError::InvalidPayload);
+        }
+        // Any historical parent has to be the exact finalized head and
+        // the sole parent. Other parents can only be current-epoch
+        // corrections to this object (checked by normal causal admission).
+        // Unknown parents are buffered, never credited until resolved.
+        for parent in &event.body.parents {
+            if self.sealed.contains_event(parent)
+                && (event.body.parents.len() != 1 || *parent != baseline.heads[0])
+            {
+                return Err(LedgerError::InvalidParents);
+            }
         }
         Ok(())
     }
@@ -257,7 +319,7 @@ impl EpochLedger {
         let mut ready = BTreeSet::new();
         for (i, event) in events.iter().enumerate() {
             event.validate(self.group, old)?;
-            self.validate_against_sealed(event)?;
+            self.validate_against_sealed(event, old)?;
             if candidate.contains_event(&event.id) {
                 return Err(LedgerError::InvalidId);
             }
@@ -296,15 +358,10 @@ impl EpochLedger {
             return Err(LedgerError::InvalidParents);
         }
         // Verify conservation and resource limits before publishing.
-        candidate.projection()?;
+        let projection = candidate.projection()?;
         let included: BTreeSet<_> = ids.into_iter().collect();
         let omitted = self.observed.difference(&included).copied().collect();
-        self.sealed_expenses.extend(
-            events
-                .iter()
-                .filter(|e| !e.body.kind.is_settlement())
-                .map(|e| e.body.expense),
-        );
+        self.sealed_expenses = projection.expenses.into_iter().map(|e| (e.id, e)).collect();
         self.applied_head = commit_id;
         self.historical_roster = roster;
         self.working = candidate.clone();
