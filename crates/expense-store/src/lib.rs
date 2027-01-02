@@ -24,12 +24,12 @@ CREATE TABLE records (
     seq INTEGER PRIMARY KEY CHECK(seq > 0),
     envelope BLOB NOT NULL
 ) STRICT;
-PRAGMA user_version = 1;
 ";
 type Result<T> = std::result::Result<T, StoreError>;
 
 #[derive(Debug)]
 pub enum StoreError {
+    ResourceLimit,
     Io(std::io::Error),
     Sqlite(rusqlite::Error),
     Ledger(LedgerError),
@@ -130,28 +130,52 @@ fn head_bytes(seq: u64, hash: Id) -> [u8; 40] {
     b
 }
 
-/// Single-group database. A second handle can read, but cannot overwrite a
-/// newer journal head. Reopen after StaleWriter or an uncertain commit.
-pub struct Store {
+mod epoch_store;
+pub use epoch_store::*;
+
+#[derive(Clone, Copy)]
+struct Format {
+    version: i64,
+    tag: u8,
+    max_records: u64,
+    max_record_bytes: usize,
+}
+
+const LEGACY: Format = Format {
+    version: 1,
+    tag: 0,
+    max_records: MAX_EVENTS as u64,
+    max_record_bytes: MAX_EVENT_WIRE_BYTES,
+};
+
+/// Shared authenticated append-only journal. Distinct format tags prevent
+/// cross-format substitution even when the group pin and key are identical.
+struct Journal {
     c: Connection,
     cipher: XChaCha20Poly1305,
     group: Id,
-    ledger: Ledger,
+    format: Format,
     seq: u64,
     hash: Id,
     sealed_head: Vec<u8>,
     usable: bool,
 }
-
-impl Store {
-    /// Exclusively creates a new file. Never overwrites an existing database.
-    /// On initialization failure, an empty/incomplete file may remain.
-    pub fn create(path: &Path, key: &[u8; 32], group: Id, genesis: &[u8]) -> Result<Self> {
-        let ledger = Ledger::from_genesis_wire(genesis, group)?;
+impl Journal {
+    fn create(
+        path: &Path,
+        key: &[u8; 32],
+        group: Id,
+        genesis: &[u8],
+        format: Format,
+    ) -> Result<Self> {
         let cipher = XChaCha20Poly1305::new(key.into());
-        let sealed_genesis = seal(&cipher, &aad(group, 0, 0), genesis)?;
+        let sealed_genesis = seal(&cipher, &aad(group, format.tag, 0), genesis)?;
         let hash = chain([0; 32], &sealed_genesis);
-        let sealed_head = seal(&cipher, &aad(group, 2, 0), &head_bytes(0, hash))?;
+        let sealed_head = seal(
+            &cipher,
+            &aad(group, format.tag + 2, 0),
+            &head_bytes(0, hash),
+        )?;
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -163,6 +187,7 @@ impl Store {
         let mut c = connect(path)?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(SCHEMA)?;
+        tx.pragma_update(None, "user_version", format.version)?;
         tx.execute(
             "INSERT INTO metadata VALUES (1, ?1, ?2)",
             params![sealed_genesis, sealed_head],
@@ -172,7 +197,7 @@ impl Store {
             c,
             cipher,
             group,
-            ledger,
+            format,
             seq: 0,
             hash,
             sealed_head,
@@ -180,14 +205,19 @@ impl Store {
         })
     }
 
-    /// Reauthenticates every signed message and the authenticated journal
-    /// head before exposing state. A read transaction gives a consistent snapshot.
-    pub fn open(path: &Path, key: &[u8; 32], group: Id) -> Result<Self> {
+    fn open<S>(
+        path: &Path,
+        key: &[u8; 32],
+        group: Id,
+        format: Format,
+        init: impl FnOnce(&[u8]) -> Result<S>,
+        mut replay: impl FnMut(&mut S, &[u8]) -> Result<()>,
+    ) -> Result<(Self, S)> {
         let mut c = connect(path)?;
         let cipher = XChaCha20Poly1305::new(key.into());
         let tx = c.transaction()?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version != 1 {
+        if version != format.version {
             return Err(StoreError::Corrupt);
         }
         let count: i64 = tx.query_row("SELECT count(*) FROM metadata", [], |r| r.get(0))?;
@@ -201,17 +231,17 @@ impl Store {
         )?;
         let genesis = unseal(
             &cipher,
-            &aad(group, 0, 0),
+            &aad(group, format.tag, 0),
             &sealed_genesis,
             MAX_GENESIS_WIRE_BYTES,
         )?;
-        let mut ledger = Ledger::from_genesis_wire(&genesis, group)?;
-        let head = unseal(&cipher, &aad(group, 2, 0), &sealed_head, 40)?;
+        let mut state = init(&genesis)?;
+        let head = unseal(&cipher, &aad(group, format.tag + 2, 0), &sealed_head, 40)?;
         if head.len() != 40 {
             return Err(StoreError::Corrupt);
         }
         let expected = u64::from_be_bytes(head[..8].try_into().map_err(|_| StoreError::Corrupt)?);
-        if expected > MAX_EVENTS as u64 {
+        if expected > format.max_records {
             return Err(StoreError::Corrupt);
         }
         let mut seq = 0u64;
@@ -225,10 +255,13 @@ impl Store {
                     return Err(StoreError::Corrupt);
                 }
                 let sealed: Vec<u8> = row.get(1)?;
-                let wire = unseal(&cipher, &aad(group, 1, seq), &sealed, MAX_EVENT_WIRE_BYTES)?;
-                if ledger.ingest_wire(&wire)?.status == Status::Duplicate {
-                    return Err(StoreError::Corrupt);
-                }
+                let wire = unseal(
+                    &cipher,
+                    &aad(group, format.tag + 1, seq),
+                    &sealed,
+                    format.max_record_bytes,
+                )?;
+                replay(&mut state, &wire)?;
                 hash = chain(hash, &sealed);
             }
         }
@@ -236,34 +269,45 @@ impl Store {
             return Err(StoreError::Corrupt);
         }
         tx.commit()?;
-        Ok(Self {
-            c,
-            cipher,
-            group,
-            ledger,
-            seq,
-            hash,
-            sealed_head,
-            usable: true,
-        })
+        Ok((
+            Self {
+                c,
+                cipher,
+                group,
+                format,
+                seq,
+                hash,
+                sealed_head,
+                usable: true,
+            },
+            state,
+        ))
     }
 
-    /// No mutable ledger access: all writes must pass through the journal.
-    pub fn ledger(&self) -> Result<&Ledger> {
-        if !self.usable {
-            return Err(StoreError::ReopenRequired);
+    fn ready(&self) -> Result<()> {
+        if self.usable {
+            Ok(())
+        } else {
+            Err(StoreError::ReopenRequired)
         }
-        Ok(&self.ledger)
     }
 
-    /// Stage ledger mutation before writing. Publish memory state only after
-    /// the SQLite transaction commits both the event and authenticated head.
-    pub fn ingest_wire(&mut self, wire: &[u8]) -> Result<IngestReport> {
-        if !self.usable {
-            return Err(StoreError::ReopenRequired);
+    /// The records and authenticated head are committed in one transaction.
+    /// Empty batches still check for a stale writer (idempotent operations).
+    fn append(&mut self, records: &[&[u8]], limit: u64) -> Result<()> {
+        self.ready()?;
+        let last = self
+            .seq
+            .checked_add(records.len() as u64)
+            .ok_or(StoreError::ResourceLimit)?;
+        if last > limit
+            || last > self.format.max_records
+            || records
+                .iter()
+                .any(|r| r.len() > self.format.max_record_bytes)
+        {
+            return Err(StoreError::ResourceLimit);
         }
-        let mut candidate = self.ledger.clone();
-        let report = candidate.ingest_wire(wire)?;
         let tx = self
             .c
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -275,19 +319,28 @@ impl Store {
             self.usable = false;
             return Err(StoreError::StaleWriter);
         }
-        if report.status == Status::Duplicate {
-            return Ok(report);
+        if records.is_empty() {
+            return Ok(());
         }
-        let seq = self.seq + 1;
-        if seq > MAX_EVENTS as u64 {
-            return Err(StoreError::Corrupt);
+        let mut seq = self.seq;
+        let mut hash = self.hash;
+        for wire in records {
+            seq += 1;
+            let sealed = seal(
+                &self.cipher,
+                &aad(self.group, self.format.tag + 1, seq),
+                wire,
+            )?;
+            hash = chain(hash, &sealed);
+            tx.execute(
+                "INSERT INTO records VALUES (?1, ?2)",
+                params![seq as i64, sealed],
+            )?;
         }
-        let sealed = seal(&self.cipher, &aad(self.group, 1, seq), wire)?;
-        let hash = chain(self.hash, &sealed);
-        let sealed_head = seal(&self.cipher, &aad(self.group, 2, 0), &head_bytes(seq, hash))?;
-        tx.execute(
-            "INSERT INTO records VALUES (?1, ?2)",
-            params![seq as i64, sealed],
+        let sealed_head = seal(
+            &self.cipher,
+            &aad(self.group, self.format.tag + 2, 0),
+            &head_bytes(seq, hash),
         )?;
         if tx.execute(
             "UPDATE metadata SET head = ?1 WHERE singleton = 1",
@@ -296,13 +349,61 @@ impl Store {
         {
             return Err(StoreError::Corrupt);
         }
-        self.usable = false; // Any uncertain commit requires reopening.
+        self.usable = false;
         tx.commit()?;
-        self.ledger = candidate;
         self.seq = seq;
         self.hash = hash;
         self.sealed_head = sealed_head;
         self.usable = true;
+        Ok(())
+    }
+}
+
+/// Single-group legacy fixed-roster database.
+pub struct Store {
+    journal: Journal,
+    ledger: Ledger,
+}
+impl Store {
+    pub fn create(path: &Path, key: &[u8; 32], group: Id, genesis: &[u8]) -> Result<Self> {
+        let ledger = Ledger::from_genesis_wire(genesis, group)?;
+        let journal = Journal::create(path, key, group, genesis, LEGACY)?;
+        Ok(Self { journal, ledger })
+    }
+    pub fn open(path: &Path, key: &[u8; 32], group: Id) -> Result<Self> {
+        let (journal, ledger) = Journal::open(
+            path,
+            key,
+            group,
+            LEGACY,
+            |genesis| Ok(Ledger::from_genesis_wire(genesis, group)?),
+            |ledger, wire| {
+                if ledger.ingest_wire(wire)?.status == Status::Duplicate {
+                    return Err(StoreError::Corrupt);
+                }
+                Ok(())
+            },
+        )?;
+        Ok(Self { journal, ledger })
+    }
+    pub fn ledger(&self) -> Result<&Ledger> {
+        self.journal.ready()?;
+        Ok(&self.ledger)
+    }
+    pub fn ingest_wire(&mut self, wire: &[u8]) -> Result<IngestReport> {
+        self.journal.ready()?;
+        let mut candidate = self.ledger.clone();
+        let report = candidate.ingest_wire(wire)?;
+        let records = [wire];
+        self.journal.append(
+            if report.status == Status::Duplicate {
+                &[]
+            } else {
+                &records
+            },
+            LEGACY.max_records,
+        )?;
+        self.ledger = candidate;
         Ok(report)
     }
 }
