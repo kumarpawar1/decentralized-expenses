@@ -72,6 +72,46 @@ There is no automatic conversion from v1.
 - Encryption is local at-rest only. Membership changes do not rotate a group
   content key, and formerly authorized members may retain old data.
 
+## Durable open-epoch outbox (experimental)
+
+The epoch journal now derives the pending delivery queue directly from
+accepted records. There is no separate event write followed by a queue write.
+Pending events remain in the journal but cannot be sent/acknowledged until
+their causal dependencies activate; rejected events are never queued.
+
+- `outbox(sender, recipient, limit)` returns accepted open-epoch envelopes in
+  causal activation order, skipping receipts recorded for that exact pair.
+  Reading does not remove events; repeat until acknowledged. Requests are
+  bounded to 256 events and 1 MiB of envelope bytes. The local scheduler
+  must transmit/retry and handle backoff; there is no network loop yet.
+- After committing and accepting an event, a receiving store can produce
+  `delivery_body(sender, recipient, event)`. The receiving identity signs
+  that exact group, membership head, sender, recipient and event ID with
+  Ed25519 over a separate domain. The fixed-size signed receipt is parsed
+  and verified before `record_delivery_receipt` appends an authenticated
+  encrypted journal record. Duplicate receipts are idempotent. A signed
+  receipt is a peer's assertion of durability, not proof of disk storage.
+- Delivery status is per member-key pair, not per independently registered
+  physical device. Receiving and acknowledging require both parties to be
+  current members; viewers may receive and acknowledge but cannot edit.
+  The transport must authenticate the endpoint, authorize the requested
+  pair, supply the caller's own identity, and encrypt messages. Do not send
+  the group inventory to former members. Forks, unknown membership or
+  unfinalized epochs block queue access. Outbox and receipt creation check
+  the persisted journal head for stale handles. The application still
+  needs one serialized writer and must discard unsent batches on membership
+  changes; no guarantee is possible against revocation unknown offline.
+- When a validated closure finalizes, delivery bookkeeping for the closed
+  epoch is cleared. Included envelopes remain in the authenticated closure
+  and omitted arrivals remain quarantined. Old receipts cannot acknowledge
+  new epochs; closure/membership catch-up, historical transfer and durable
+  control-message delivery remain separate work. The outbox alone cannot
+  synchronize a newly joined or out-of-date peer.
+- Receipts count toward the existing 200,000-record quota; no compaction
+  or receipt batching yet. The receipt tag extends the experimental v2
+  journal. Old binaries fail closed on encountering it; no downgrade or
+  wire capability negotiation is implemented. No new dependencies.
+
 ## Verification and limitations
 
 Synthetic tests cover restart/replay, pending activation and rejection,
@@ -96,7 +136,7 @@ implements experimental dynamic membership persistence, not key management.
 
 Cloning the whole ledger on each ingest and replaying the complete journal
 on open favor correctness over performance; this is not yet a production
-large-group design. Batches, indexed incremental projection, durable outbox,
+large-group design. Receipt batching, indexed incremental projection,
 authenticated checkpoint strategy, storage quotas, migrations and profiling
 are remaining work. Android integration requires a Keystore-wrapped random
 key, app-private no-backup directory policy and tests of lifecycle and

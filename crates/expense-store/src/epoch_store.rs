@@ -2,14 +2,20 @@
 //! Experimental atomic epoch journal. Not a network protocol or E2EE layer.
 use super::{Format, Journal, Result, StoreError};
 use expense_ledger::{
-    EpochEvent, EpochLedger, FinalizeReport, Genesis, Id, IngestReport, LedgerError,
-    MembershipCommit, MembershipStatus, Status, MAX_EPOCH_EVENT_WIRE_BYTES,
+    DeliveryBody, DeliveryReceipt, EpochEvent, EpochLedger, FinalizeReport, Genesis, Id,
+    IngestReport, LedgerError, MembershipCommit, MembershipStatus, Status,
+    MAX_EPOCH_EVENT_WIRE_BYTES,
 };
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 pub const MAX_EPOCH_JOURNAL_RECORDS: u64 = 200_000;
 pub const MAX_CLOSURE_EVENTS: usize = 4096;
 pub const MAX_CLOSURE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_OUTBOX_EVENTS: usize = 256;
+pub const MAX_OUTBOX_BYTES: usize = 1024 * 1024;
 const FORMAT: Format = Format {
     version: 2,
     tag: 3,
@@ -21,19 +27,29 @@ const EVENT: u8 = 0;
 const MEMBERSHIP: u8 = 1;
 const CLOSURE: u8 = 2;
 const SEALED_EVENT: u8 = 3;
+const RECEIPT: u8 = 4;
 
 #[derive(Clone)]
 struct State {
+    group: Id,
     ledger: EpochLedger,
     observed: BTreeMap<Id, Vec<u8>>,
     quarantine: BTreeMap<Id, Vec<u8>>,
+    // Accepted open-epoch events in causal activation order, not ID order.
+    delivery_order: Vec<Id>,
+    accepted: BTreeSet<Id>,
+    delivered: BTreeMap<(Id, Id), BTreeSet<Id>>,
 }
 impl State {
     fn new(genesis: &[u8], group: Id) -> Result<Self> {
         Ok(Self {
+            group,
             ledger: EpochLedger::new(Genesis::from_wire(genesis)?, group)?,
             observed: BTreeMap::new(),
             quarantine: BTreeMap::new(),
+            delivery_order: Vec::new(),
+            accepted: BTreeSet::new(),
+            delivered: BTreeMap::new(),
         })
     }
     fn event(&mut self, wire: &[u8]) -> Result<IngestReport> {
@@ -43,7 +59,61 @@ impl State {
         if report.status != Status::Duplicate {
             self.observed.insert(id, wire.to_vec());
         }
+        for id in &report.activated {
+            if !self.accepted.insert(*id) || !self.observed.contains_key(id) {
+                return Err(StoreError::Corrupt);
+            }
+            self.delivery_order.push(*id);
+        }
         Ok(report)
+    }
+    fn active_pair(
+        &self,
+        sender: Id,
+        recipient: Id,
+    ) -> Result<&expense_ledger::MembershipSnapshot> {
+        let current = self.ledger.history().current()?;
+        if current.head != self.ledger.applied_head() {
+            return Err(LedgerError::UnfinalizedEpoch.into());
+        }
+        if sender == recipient
+            || !current.roster.contains_key(&sender)
+            || !current.roster.contains_key(&recipient)
+        {
+            return Err(LedgerError::Forbidden.into());
+        }
+        Ok(current)
+    }
+    fn receipt_body(&self, sender: Id, recipient: Id, event: Id) -> Result<DeliveryBody> {
+        let current = self.active_pair(sender, recipient)?;
+        if !self.accepted.contains(&event) {
+            return Err(LedgerError::InvalidId.into());
+        }
+        Ok(DeliveryBody {
+            group: self.group,
+            membership_head: current.head,
+            sender,
+            recipient,
+            event,
+        })
+    }
+    fn receipt(&mut self, wire: &[u8]) -> Result<bool> {
+        let receipt = DeliveryReceipt::from_wire(wire)?;
+        let b = &receipt.body;
+        if b.group != self.group {
+            return Err(LedgerError::WrongGroup.into());
+        }
+        let current = self.active_pair(b.sender, b.recipient)?;
+        if b.membership_head != current.head {
+            return Err(LedgerError::StaleMembership.into());
+        }
+        receipt.verify(&current.roster[&b.recipient])?;
+        self.receipt_body(b.sender, b.recipient, b.event)?;
+        Ok(self
+            .delivered
+            .entry((b.sender, b.recipient))
+            .or_default()
+            .insert(b.event))
     }
     fn forked(&self) -> bool {
         matches!(
@@ -72,6 +142,9 @@ impl State {
             self.quarantine.insert(*omitted, wire);
         }
         self.observed.clear();
+        self.delivery_order.clear();
+        self.accepted.clear();
+        self.delivered.clear();
         Ok(report)
     }
 }
@@ -107,6 +180,7 @@ impl Replay {
         match tag {
             EVENT if self.state.event(wire)?.status != Status::Duplicate => Ok(()),
             MEMBERSHIP if self.state.membership(wire)? != MembershipStatus::Duplicate => Ok(()),
+            RECEIPT if self.state.receipt(wire)? => Ok(()),
             CLOSURE if wire.len() == 36 => {
                 let id = wire[..32].try_into().map_err(|_| StoreError::Corrupt)?;
                 let count =
@@ -135,6 +209,12 @@ fn tagged(tag: u8, wire: &[u8]) -> Vec<u8> {
     let mut record = vec![tag];
     record.extend_from_slice(wire);
     record
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueuedEvent {
+    pub id: Id,
+    pub wire: Vec<u8>,
 }
 
 /// Durable membership-aware single-group ledger. No automatic migration
@@ -180,6 +260,58 @@ impl EpochStore {
     pub fn quarantine(&self) -> Result<&BTreeMap<Id, Vec<u8>>> {
         self.journal.ready()?;
         Ok(&self.state.quarantine)
+    }
+    /// Read the next bounded retry batch for a current member pair.
+    /// No dequeue on read: retry until a signed receipt is durably recorded.
+    /// The caller must authenticate the transport endpoint before sending.
+    pub fn outbox(&mut self, sender: Id, recipient: Id, limit: usize) -> Result<Vec<QueuedEvent>> {
+        self.journal.ready()?;
+        self.state.active_pair(sender, recipient)?;
+        self.journal.append(&[], MAX_EPOCH_JOURNAL_RECORDS)?;
+        let delivered = self.state.delivered.get(&(sender, recipient));
+        let mut batch = Vec::new();
+        let mut bytes = 0usize;
+        for id in &self.state.delivery_order {
+            if batch.len() >= limit.min(MAX_OUTBOX_EVENTS) {
+                break;
+            }
+            if delivered.is_some_and(|ids| ids.contains(id)) {
+                continue;
+            }
+            let wire = self.state.observed.get(id).ok_or(StoreError::Corrupt)?;
+            if bytes + wire.len() > MAX_OUTBOX_BYTES {
+                break;
+            }
+            bytes += wire.len();
+            batch.push(QueuedEvent {
+                id: *id,
+                wire: wire.clone(),
+            });
+        }
+        Ok(batch)
+    }
+    /// Build a receipt only for an accepted, committed open-epoch event.
+    /// The recipient's signing key is supplied outside storage.
+    pub fn delivery_body(&mut self, sender: Id, recipient: Id, event: Id) -> Result<DeliveryBody> {
+        self.journal.ready()?;
+        let body = self.state.receipt_body(sender, recipient, event)?;
+        self.journal.append(&[], MAX_EPOCH_JOURNAL_RECORDS)?;
+        Ok(body)
+    }
+    /// Verify and persist an acknowledgement for the exact sender/recipient/
+    /// group/head/event tuple. Returns false for a previously stored receipt.
+    pub fn record_delivery_receipt(&mut self, wire: &[u8]) -> Result<bool> {
+        self.journal.ready()?;
+        let mut candidate = self.state.clone();
+        let added = candidate.receipt(wire)?;
+        let record = tagged(RECEIPT, wire);
+        let records = [record.as_slice()];
+        self.journal.append(
+            if added { &records } else { &[] },
+            MAX_EPOCH_JOURNAL_RECORDS,
+        )?;
+        self.state = candidate;
+        Ok(added)
     }
     pub fn ingest_wire(&mut self, wire: &[u8]) -> Result<IngestReport> {
         self.journal.ready()?;

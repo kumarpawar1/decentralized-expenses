@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Experimental fixed-membership signed ledger. No durable persistence,
 //! live synchronization, key recovery or group encryption implemented here.
+mod delivery;
 mod epoch;
 mod membership;
 mod model;
 mod replica;
 mod wire;
+pub use delivery::*;
 pub use epoch::*;
 pub use membership::*;
 pub use model::*;

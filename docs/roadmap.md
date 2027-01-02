@@ -65,3 +65,10 @@ including pending receipt activation and sealed replay, and encrypted restart
 coverage. No restoration of general write authority. Private settlement
 exchange, former-key revocation, duplicate real-world payment review, version
 negotiation, durable synchronization queue and key recovery remain open.
+
+Phase 2 twelfth slice: durable open-epoch delivery queue derived from the
+encrypted event journal, bounded causal retry batches, recipient-signed
+group/head/sender/recipient/event receipts, pair-specific acknowledgement
+replay, membership freeze and stale-handle checks. Actual connection
+scheduling, backoff, control/closure synchronization, multi-device
+identity, private network authorization, E2EE and recovery remain open.
