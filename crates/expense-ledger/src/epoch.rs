@@ -137,6 +137,7 @@ pub struct FinalizeReport {
 /// The membership chain may advance before its exact sealed inventory is
 /// available. Authoritative projection and new writes are frozen until all
 /// intervening seals validate. Existing history is never modified in place.
+#[derive(Clone)]
 pub struct EpochLedger {
     group: Id,
     history: MembershipHistory,

@@ -36,6 +36,42 @@ service. It is not a production database or a release security claim.
   disk full and key loss. An existing handle is a snapshot of its own last
   commit; reopen to observe other writers.
 
+## Format v2: membership-aware epoch journal
+
+`EpochStore` uses the same internal authenticated append-only journal but a
+separate SQLite schema version and separate AEAD record tags. Neither format
+opens the other, even if an attacker changes the SQLite version integer.
+There is no automatic conversion from v1.
+
+- Signed open-epoch events, including pending arrivals, and signed membership
+  commits are individually encrypted and replayed in arrival order. Known
+  commits without validated inventories freeze authoritative projection
+  across restarts. Authenticated membership forks remain frozen across
+  restarts; the first fork evidence is journaled even if the membership
+  history cap prevents retaining its full snapshot. A failed membership
+  write invalidates the current handle; the caller must retain and retry
+  the message on reopen before trusting the projection.
+- An epoch finalization is one transaction with an encrypted closure header
+  (commit ID and exact event count), followed by every signed envelope in
+  the closing inventory, followed by replacement of the authenticated head.
+  The inventory is verified against the signed digest and causal projection
+  before the write; replay revalidates it. An incomplete closure is not
+  readable as a valid state. A failed closure leaves the previous pending
+  epoch untouched.
+- Previously observed signed envelopes omitted from the closure, including
+  pending or subsequently rejected arrivals, are retained as audit-only
+  quarantine. They are never automatically credited or republished, and the
+  same quarantine is derived from encrypted records after restart. A late
+  event first received after closure is still rejected, not quarantined.
+  Export, explicit corrections and review UX are future work.
+- Prototype caps: 200,000 journal records per group, one reserved additional
+  record for the first authenticated fork, and 4,096 events / 16 MiB encoded
+  envelope bytes per closure. Storage limits can stop progress; no automatic
+  compaction, chunked closure or recovery from a closure exceeding the cap.
+  Cloning and full replay are not a large-group production design.
+- Encryption is local at-rest only. Membership changes do not rotate a group
+  content key, and formerly authorized members may retain old data.
+
 ## Verification and limitations
 
 Synthetic tests cover restart/replay, pending activation and rejection,
@@ -55,7 +91,8 @@ wire envelopes instead. The decrypted state lives in process memory;
 no claim is made about zeroizing all decrypted application data or OS
 swap/crash dumps. The caller owns key lifecycle and clearing its key copies.
 No backup/export/import, key wrapping/recovery, multi-group indexing, encrypted
-attachments, dynamic membership, or group end-to-end encryption is implemented.
+attachments, or group end-to-end encryption is implemented. Format v2
+implements experimental dynamic membership persistence, not key management.
 
 Cloning the whole ledger on each ingest and replaying the complete journal
 on open favor correctness over performance; this is not yet a production

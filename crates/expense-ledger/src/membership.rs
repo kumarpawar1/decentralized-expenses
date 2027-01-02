@@ -289,6 +289,7 @@ pub enum MembershipStatus {
 /// The genesis owner alone serializes transitions; no network server is
 /// involved. Any valid sibling commits permanently freeze current authorization.
 /// Historic branch snapshots remain available for audit only.
+#[derive(Clone)]
 pub struct MembershipHistory {
     group: Id,
     owner: Id,

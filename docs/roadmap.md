@@ -43,3 +43,11 @@ historical balance preservation and immutable sealed expenses. Next:
 encrypted persistence of epoch/membership state and quarantine, correction
 and departed-member settlement policies, key rotation and transport.
 See [epoch-aware ledger](epoch-ledger.md).
+
+Phase 2 ninth slice: reusable authenticated SQLite journal plus separate
+epoch-aware format, atomic multi-record inventory finalization, durable
+membership freeze and fork evidence, and encrypted audit-only quarantine of
+previously observed omitted records. Explicit resource caps and no v1
+migration. Next: correction and departed-member settlement policies, durable
+outbox and checkpoint/backup strategy, key rotation and transport. See
+[local store](local-store.md).
