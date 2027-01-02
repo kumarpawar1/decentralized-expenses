@@ -210,14 +210,35 @@ production-ready concurrent networking daemon. An elected initiator has
 to be online, with a usable address, and run its schedule; changes on a
 listen-only peer wait for its counterpart to dial. With multiple peers,
 a busy responder can still cause bounded timeouts (no wait-for cycle is
-claimed, not zero contention). Local edits and scheduler reconfiguration
-currently require stopping/restarting the foreground run; no application
-command queue yet. One group store per runtime, no multi-device identities.
+claimed, not zero contention). Scheduler reconfiguration still requires stopping/restarting the run.
+One group store per runtime, no multi-device identities.
 No public listener admission/rate-limiting policy, NAT/CGNAT/relay tests,
 byte-offset chunking, offline mailbox, global rollback recovery, invitation
 bootstrap, anti-entropy inventory reconciliation, Android runtime or
 production threat-model audit. Do not expose a public listener or use real
 financial data yet.
+
+## Trusted local application commands
+
+`application_commands()` supplies a cloneable client and a single inbox for
+`run_with_commands`. The bounded 16-slot queue rejects excess requests
+immediately. A snapshot returns the projected balances and expense history,
+local identity, applied membership head and peer statuses. Create and edit
+commands accept bounded unsigned drafts; the runtime determines the group,
+epoch and author, signs and durably ingests through the existing ledger.
+The caller supplies a unique stable expense ID, expected membership head and
+(for edits) the exact visible parent. Stale membership or ambiguous/stale
+revisions are rejected. An identical signed event retried within the same
+membership head is idempotent. Dropping a reply before execution cancels the
+command; once execution starts it may commit despite cancellation.
+
+Commands are processed between bounded network attempts, not concurrently
+with store writes. A response may wait through an active attempt (up to 45
+seconds plus synchronous work); this is not yet a responsive Android service.
+The host must drop the inbox after permanent shutdown. No delete, settlement,
+conflict-resolution or membership command, pagination, FFI or Android UI yet.
+The Android ARM64 CI job builds the full Rust network library at API 24;
+it is not a JNI link or a device execution test.
 
 ## Encrypted trusted peer configuration
 

@@ -19,6 +19,8 @@ mod scheduler;
 pub use scheduler::*;
 mod runtime;
 pub use runtime::*;
+mod commands;
+pub use commands::*;
 mod peer_config;
 pub use peer_config::*;
 

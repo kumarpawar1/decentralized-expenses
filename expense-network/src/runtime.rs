@@ -27,6 +27,7 @@ pub enum RuntimeEvent {
 enum Work {
     Incoming(Option<Box<Incoming>>),
     Due,
+    Command(Option<Box<crate::commands::Command>>),
 }
 
 async fn wait_due(due: Option<Instant>) {
@@ -105,6 +106,15 @@ fn changed(event: &RuntimeEvent) -> bool {
     }
 }
 
+async fn wait_command(
+    inbox: &mut Option<&mut CommandInbox>,
+) -> Option<Box<crate::commands::Command>> {
+    match inbox {
+        Some(inbox) => inbox.receiver.recv().await.map(Box::new),
+        None => pending().await,
+    }
+}
+
 /// Run until the supplied shutdown future resolves or the endpoint closes.
 /// Both peers must run this same election policy and provision each other's
 /// endpoint/member pins. The endpoint must listen on DUPLEX_ALPN.
@@ -125,6 +135,50 @@ pub async fn run_foreground<S, F>(
     store: &mut EpochStore,
     key: &SigningKey,
     shutdown: S,
+    on_event: F,
+) -> RuntimeStop
+where
+    S: Future<Output = ()>,
+    F: FnMut(RuntimeEvent),
+{
+    run_loop(endpoint, scheduler, store, key, None, shutdown, on_event).await
+}
+
+/// Like run_foreground, but processes trusted local commands between bounded
+/// network attempts. No concurrent mutable store access or mid-session edits.
+/// The host owns the inbox; on return drop it to reject remaining requests.
+pub async fn run_with_commands<S, F>(
+    endpoint: &Endpoint,
+    scheduler: &mut PeerScheduler,
+    store: &mut EpochStore,
+    key: &SigningKey,
+    inbox: &mut CommandInbox,
+    shutdown: S,
+    on_event: F,
+) -> RuntimeStop
+where
+    S: Future<Output = ()>,
+    F: FnMut(RuntimeEvent),
+{
+    run_loop(
+        endpoint,
+        scheduler,
+        store,
+        key,
+        Some(inbox),
+        shutdown,
+        on_event,
+    )
+    .await
+}
+
+async fn run_loop<S, F>(
+    endpoint: &Endpoint,
+    scheduler: &mut PeerScheduler,
+    store: &mut EpochStore,
+    key: &SigningKey,
+    mut inbox: Option<&mut CommandInbox>,
+    shutdown: S,
     mut on_event: F,
 ) -> RuntimeStop
 where
@@ -140,6 +194,7 @@ where
             tokio::select! {
                 incoming = endpoint.accept() => Work::Incoming(incoming.map(Box::new)),
                 _ = wait_due(due) => Work::Due,
+                command = wait_command(&mut inbox) => Work::Command(command),
             }
         };
         let work = tokio::select! {
@@ -150,6 +205,17 @@ where
         if matches!(&work, Work::Incoming(None)) {
             return RuntimeStop::EndpointClosed;
         }
+        let work = match work {
+            Work::Command(Some(command)) => {
+                crate::commands::execute(*command, store, key, scheduler);
+                continue;
+            }
+            Work::Command(None) => {
+                inbox = None;
+                continue;
+            }
+            work => work,
+        };
         let attempt = async {
             match work {
                 Work::Incoming(Some(incoming)) => {
@@ -159,7 +225,7 @@ where
                     .run_runtime_due(endpoint, store, key)
                     .await
                     .map(RuntimeEvent::Outbound),
-                Work::Incoming(None) => None,
+                Work::Incoming(None) | Work::Command(_) => None,
             }
         };
         let event = tokio::select! {
