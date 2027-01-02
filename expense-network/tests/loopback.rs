@@ -3,9 +3,10 @@ use ed25519_dalek::SigningKey;
 use expense_ledger::*;
 use expense_money::{Allocation, Expense};
 use expense_network::{
-    auto_step, pull_next_closure, push_batch, push_once, receive_once, serve_auto, serve_sync,
-    AutoServed, NetworkError, PeerPin, PeerScheduler, PeerTarget, Served, SyncStep, ALPN,
-    AUTO_ALPN, MAX_BATCH_EVENTS, SYNC_ALPN,
+    auto_step, duplex_step, pull_next_closure, push_batch, push_once, receive_once, run_foreground,
+    serve_auto, serve_duplex, serve_sync, AutoServed, NetworkError, PeerPin, PeerScheduler,
+    PeerTarget, RuntimeEvent, RuntimeStop, Served, SyncStep, ALPN, AUTO_ALPN, DUPLEX_ALPN,
+    MAX_BATCH_EVENTS, SYNC_ALPN,
 };
 use expense_store::EpochStore;
 use iroh::{
@@ -93,7 +94,12 @@ async fn endpoint() -> Endpoint {
         .clear_ip_transports()
         .bind_addr("127.0.0.1:0")
         .unwrap()
-        .alpns(vec![ALPN.to_vec(), SYNC_ALPN.to_vec(), AUTO_ALPN.to_vec()])
+        .alpns(vec![
+            ALPN.to_vec(),
+            SYNC_ALPN.to_vec(),
+            AUTO_ALPN.to_vec(),
+            DUPLEX_ALPN.to_vec(),
+        ])
         .bind()
         .await
         .unwrap()
@@ -1036,5 +1042,279 @@ async fn scheduler_unreachable_peer_does_not_block_next_due_peer() {
         f.a.ledger().unwrap().projection().unwrap(),
         f.b.ledger().unwrap().projection().unwrap()
     );
+    tokio::join!(a.close(), b.close());
+}
+
+fn member_expense(
+    store: &mut EpochStore,
+    group: Id,
+    head: Id,
+    epoch: u64,
+    key: &SigningKey,
+    payer_share: Id,
+    seed: u8,
+) -> Id {
+    let author = member_id(&key.verifying_key().to_bytes());
+    let event = EpochEvent::sign(
+        head,
+        EventBody {
+            group,
+            epoch,
+            author,
+            expense: [seed; 32],
+            kind: Kind::Create,
+            parents: vec![],
+            payload: Some(Expense {
+                amount: 230,
+                currency: "EUR".into(),
+                note: "synthetic reverse".into(),
+                paid: Allocation::from([(hex_id(&author), 230)]),
+                shares: Allocation::from([(hex_id(&payer_share), 230)]),
+            }),
+        },
+        key,
+    )
+    .unwrap();
+    store.ingest_wire(&event.to_wire().unwrap()).unwrap();
+    event.id
+}
+
+#[tokio::test]
+async fn v4_duplex_transfers_both_original_expenses_on_one_connection() {
+    let mut f = Fixture::new();
+    let owner = member_id(&f.owner.verifying_key().to_bytes());
+    let member = member_id(&f.member.verifying_key().to_bytes());
+    let reverse = member_expense(&mut f.b, f.group, f.group, 0, &f.member, owner, 10);
+    let (a, b) = tokio::join!(endpoint(), endpoint());
+    // Reverse batch can include a harmless copy of the first direction's
+    // event. Durable, pair-scoped receipts suppress retransmission afterward.
+    for n in 0..3 {
+        let (left, right) = pair_for(&a, &b, DUPLEX_ALPN).await;
+        let (client, server) = tokio::join!(
+            duplex_step(&left, &mut f.a, &f.owner, pin(&b, &f.member)),
+            serve_duplex(&right, &mut f.b, &f.member, pin(&a, &f.owner)),
+        );
+        let SyncStep::Duplex { sent, received } = client.unwrap() else {
+            panic!("expected duplex");
+        };
+        assert_eq!(
+            server.unwrap(),
+            AutoServed::Duplex {
+                sent: received.clone(),
+                received: sent.clone()
+            }
+        );
+        if n == 0 {
+            assert!(sent.contains(&f.event));
+            assert!(received.contains(&reverse));
+            assert_eq!(
+                f.a.ledger().unwrap().projection().unwrap(),
+                f.b.ledger().unwrap().projection().unwrap()
+            );
+        }
+        if n == 2 {
+            assert!(sent.is_empty() && received.is_empty());
+        }
+        left.close(0u32.into(), b"done");
+        f.a = EpochStore::open(&f._dir.path().join("a.db"), &[41; 32], f.group).unwrap();
+        f.b = EpochStore::open(&f._dir.path().join("b.db"), &[42; 32], f.group).unwrap();
+    }
+    assert!(f.a.outbox(owner, member, 1).unwrap().is_empty());
+    assert!(f.b.outbox(member, owner, 1).unwrap().is_empty());
+    tokio::join!(a.close(), b.close());
+}
+
+#[tokio::test]
+async fn v4_automatic_closure_then_duplex_does_not_reuse_stale_session() {
+    let mut f = Fixture::new();
+    let (a, b) = tokio::join!(endpoint(), endpoint());
+    let group = f.group;
+    let member = member_id(&f.member.verifying_key().to_bytes());
+    let event = EpochEvent::from_wire(&queued(&mut f)[0].wire).unwrap();
+    let head = close_epoch(
+        &mut f,
+        group,
+        0,
+        &[event],
+        MembershipAction::SetRole {
+            member,
+            role: Role::Admin,
+        },
+    );
+    let fresh = append(&mut f, head, 1, [10; 32], None);
+    let (left, right) = pair_for(&a, &b, DUPLEX_ALPN).await;
+    let (client, server) = tokio::join!(
+        duplex_step(&left, &mut f.a, &f.owner, pin(&b, &f.member)),
+        serve_duplex(&right, &mut f.b, &f.member, pin(&a, &f.owner))
+    );
+    assert_eq!(client.unwrap(), SyncStep::OfferedClosure(head));
+    assert_eq!(server.unwrap(), AutoServed::ReceivedClosure(head));
+    left.close(0u32.into(), b"done");
+    let owner = member_id(&f.owner.verifying_key().to_bytes());
+    let reverse = member_expense(&mut f.b, group, head, 1, &f.member, owner, 11);
+    let (left, right) = pair_for(&a, &b, DUPLEX_ALPN).await;
+    let (client, server) = tokio::join!(
+        duplex_step(&left, &mut f.a, &f.owner, pin(&b, &f.member)),
+        serve_duplex(&right, &mut f.b, &f.member, pin(&a, &f.owner))
+    );
+    let SyncStep::Duplex { sent, received } = client.unwrap() else {
+        panic!("expected duplex")
+    };
+    assert!(sent.contains(&fresh.id) && received.contains(&reverse));
+    assert_eq!(
+        server.unwrap(),
+        AutoServed::Duplex {
+            sent: received,
+            received: sent
+        }
+    );
+    assert_eq!(
+        f.a.ledger().unwrap().projection().unwrap(),
+        f.b.ledger().unwrap().projection().unwrap()
+    );
+    left.close(0u32.into(), b"done");
+    tokio::join!(a.close(), b.close());
+}
+
+#[tokio::test]
+async fn foreground_three_running_peers_exchange_independent_expenses_without_dial_cycles() {
+    use std::{cell::RefCell, collections::BTreeSet, time::Duration};
+    let extra = SigningKey::from_bytes(&[3; 32]);
+    let mut f = Fixture::with_extra(Some(&extra));
+    let mut third = EpochStore::create(
+        &f._dir.path().join("c.db"),
+        &[43; 32],
+        f.group,
+        &f.genesis_wire,
+    )
+    .unwrap();
+    let owner = member_id(&f.owner.verifying_key().to_bytes());
+    member_expense(&mut f.b, f.group, f.group, 0, &f.member, owner, 10);
+    member_expense(&mut third, f.group, f.group, 0, &extra, owner, 11);
+    let (a, b, c) = tokio::join!(endpoint(), endpoint(), endpoint());
+    let mut sa = PeerScheduler::new(vec![target(&b, &f.member), target(&c, &extra)]).unwrap();
+    let mut sb = PeerScheduler::new(vec![target(&a, &f.owner), target(&c, &extra)]).unwrap();
+    let mut sc = PeerScheduler::new(vec![target(&a, &f.owner), target(&b, &f.member)]).unwrap();
+    let pairs = RefCell::new(BTreeSet::new());
+    let observe = |local, event| match event {
+        RuntimeEvent::Outbound(status) => {
+            assert!(local < status.endpoint);
+            if matches!(status.last_result, Some(Ok(SyncStep::Duplex { .. }))) {
+                pairs.borrow_mut().insert((local, status.endpoint));
+            }
+        }
+        RuntimeEvent::Inbound {
+            endpoint: Some(peer),
+            result: Ok(_),
+        } => assert!(peer < local),
+        _ => {}
+    };
+    let stop = || async {
+        loop {
+            if pairs.borrow().len() == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let ran = tokio::time::timeout(Duration::from_secs(25), async {
+        tokio::join!(
+            run_foreground(&a, &mut sa, &mut f.a, &f.owner, stop(), |e| observe(
+                a.id(),
+                e
+            )),
+            run_foreground(&b, &mut sb, &mut f.b, &f.member, stop(), |e| observe(
+                b.id(),
+                e
+            )),
+            run_foreground(&c, &mut sc, &mut third, &extra, stop(), |e| observe(
+                c.id(),
+                e
+            )),
+        )
+    })
+    .await
+    .expect("all three elected pairs should complete");
+    assert_eq!(
+        ran,
+        (
+            RuntimeStop::Shutdown,
+            RuntimeStop::Shutdown,
+            RuntimeStop::Shutdown
+        )
+    );
+    assert_eq!(pairs.borrow().len(), 3);
+    let p = f.a.ledger().unwrap().projection().unwrap();
+    assert_eq!(p, f.b.ledger().unwrap().projection().unwrap());
+    assert_eq!(p, third.ledger().unwrap().projection().unwrap());
+    tokio::join!(a.close(), b.close(), c.close());
+}
+
+#[tokio::test]
+async fn foreground_shutdown_and_endpoint_close_while_idle() {
+    let mut f = Fixture::new();
+    let a = endpoint().await;
+    let mut scheduler = PeerScheduler::new(vec![]).unwrap();
+    let stopped = run_foreground(&a, &mut scheduler, &mut f.a, &f.owner, async {}, |_| {
+        panic!("idle")
+    })
+    .await;
+    assert_eq!(stopped, RuntimeStop::Shutdown);
+    let (stopped, ()) = tokio::join!(
+        run_foreground(
+            &a,
+            &mut scheduler,
+            &mut f.a,
+            &f.owner,
+            std::future::pending(),
+            |_| panic!("idle")
+        ),
+        a.close()
+    );
+    assert_eq!(stopped, RuntimeStop::EndpointClosed);
+}
+
+#[tokio::test]
+async fn foreground_shutdown_cancels_stalled_authenticated_attempt_without_dequeue() {
+    use std::{cell::Cell, time::Duration};
+    let mut f = Fixture::new();
+    let (a, b) = tokio::join!(endpoint(), endpoint());
+    // Make the owner endpoint the elected dialer by swapping physical endpoints.
+    let (dialer, listener) = if a.id() < b.id() { (&a, &b) } else { (&b, &a) };
+    let mut scheduler = PeerScheduler::new(vec![target(listener, &f.member)]).unwrap();
+    let observed = Cell::new(false);
+    let stalled = async {
+        let conn = listener.accept().await.unwrap().await.unwrap();
+        let (_send, mut recv) = conn.accept_bi().await.unwrap();
+        let mut hello = [0; PEER_HELLO_BYTES];
+        recv.read_exact(&mut hello).await.unwrap();
+        observed.set(true);
+        // Don't send a proof or a receipt. Cancellation must close this conn.
+        tokio::time::timeout(Duration::from_secs(3), conn.closed())
+            .await
+            .expect("shutdown closed stalled session");
+    };
+    let stop = async {
+        while !observed.get() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let (stopped, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            run_foreground(
+                dialer,
+                &mut scheduler,
+                &mut f.a,
+                &f.owner,
+                stop,
+                |_| panic!("cancelled attempt is not reported as success")
+            ),
+            stalled
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(stopped, RuntimeStop::Shutdown);
+    assert_eq!(queued(&mut f).len(), 1);
     tokio::join!(a.close(), b.close());
 }

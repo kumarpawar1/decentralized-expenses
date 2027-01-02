@@ -27,3 +27,9 @@ The independent lockfile pins Iroh 1.2.0 (MIT OR Apache-2.0); dependencies
 retain their licenses. This introduces a larger transitive dependency tree;
 a comprehensive license-text, security, and SBOM review is still required
 before redistribution of a production binary.
+
+The original network runtime and peer configuration adapter remain
+AGPL-3.0-or-later. The configuration adapter directly uses packages already
+present in the network lockfile: chacha20poly1305 0.10.1 (Apache-2.0 OR MIT),
+getrandom 0.2.17 (MIT OR Apache-2.0), and tempfile (MIT OR Apache-2.0).
+No new locked third-party packages were introduced by this slice.

@@ -147,16 +147,101 @@ and a hard 300-second cap. Success resets the failure count.
 failure backoff. Backoff and status are in memory; restart resets them,
 not durable acknowledgements or applied heads.
 
-This is a serialized, caller-driven scheduling primitive, **not** an
-autonomous background service. The owning application still must arbitrate
-inbound and outbound work without concurrent mutable store access or
-mutually blocked dialers, persist trusted address/key mappings, close and
-release endpoints gracefully, enforce public listener rate and connection
-limits, and implement Android lifecycle/background policies. No byte-offset
-chunking, global rollback recovery, invitation bootstrap, anti-entropy
-inventory reconciliation, public discovery, NAT/relay tests, multi-device
-routing, Android runtime or production threat-model audit. Do not expose
-a public listener or use real financial data yet.
+The caller-driven v3 interface remains available. V4 and the foreground
+runtime below add symmetric transfer and serialized inbound/outbound
+arbitration, while preserving v3 behavior for explicit v3 callers.
+
+## Wire v4: duplex transfer
+
+ALPN: `decentralized-expenses/epoch-duplex/v4`. A new ALPN changes the TLS
+exporter context, not the membership or event format. V4 reuses v3
+head-based closure offer/pull and defer; these operations terminate after
+one exchange. Aligned peers instead exchange up to one bounded batch
+(32 events and 1 MiB) in each direction under the same authenticated session:
+
+1. Client opens the first bidirectional stream, performs the existing
+   membership handshake and sends a BATCH request. Server durably accepts
+   eligible events and returns the exact ordered signed receipts.
+2. After serving that batch, server opens a second bidirectional stream
+   and sends BATCH (identical count, length and FIN framing). Client checks
+   the operation and verifies/admits the events and returns signed receipts.
+   No membership changes occur within live batch operations. Each store
+   operation still checks the connection-bound authorization, durable head
+   and current pair.
+3. After durably recording the reverse receipts, server opens one
+   unidirectional stream with the fixed completion marker
+   `expense-duplex/v4/done` and FIN. Client requires exact marker and EOF
+   before reporting successful duplex completion and closing the connection.
+   The marker is an authenticated channel signal, not proof of remote disk
+   persistence. Signed transaction receipts remain authoritative.
+
+The 30-second operation deadline covers both directions. Retries still
+operate at event/closure boundaries. The reverse batch may include a
+redundant copy of an event just received in the first batch; duplicates and
+pair-specific signed acknowledgements prevent double-counting and eventually
+drain the queues. V4 is a distinct protocol, with no automatic downgrade.
+Unrecognized operations, invalid frames or interruption abort the session.
+
+## Foreground runtime
+
+`run_foreground` owns exclusive mutable access to the initialized group
+store and scheduler for its lifetime. Each provisioned endpoint pair
+elects the lexicographically smaller endpoint ID as the initiator;
+the other side accepts. An inbound initiator with an ID not strictly
+smaller than the local ID is rejected, as are unprovisioned endpoint IDs
+and non-v4 ALPN. This imposes a strict order on dial dependencies, avoiding
+cycles among cooperating runtimes without a shared server or election
+service. Both sides can nevertheless send live expenses in v4.
+
+The runtime selects due outgoing work or incoming connections using async
+selection, drives exactly one attempt at a time, and uses the scheduler's
+existing per-peer backoff. No unbounded spawned task queue. Inbound QUIC
+handshake is bounded at 10 seconds; the session at 30 seconds; after
+success, the responder waits up to five seconds for the client to close
+the connection, keeping buffered responses alive. Runtime events report
+completed inbound/outbound results. Inbound or outbound received progress
+wakes healthy idle targets to propagate changes, never bypassing failure
+backoff. A supplied shutdown future takes priority over new work and
+cancels an in-flight attempt; durable receipt/head state remains. Endpoint
+closure stops an idle listener. The host owns endpoint shutdown.
+
+This is a **foreground prototype**, not an Android background service or a
+production-ready concurrent networking daemon. An elected initiator has
+to be online, with a usable address, and run its schedule; changes on a
+listen-only peer wait for its counterpart to dial. With multiple peers,
+a busy responder can still cause bounded timeouts (no wait-for cycle is
+claimed, not zero contention). Local edits and scheduler reconfiguration
+currently require stopping/restarting the foreground run; no application
+command queue yet. One group store per runtime, no multi-device identities.
+No public listener admission/rate-limiting policy, NAT/CGNAT/relay tests,
+byte-offset chunking, offline mailbox, global rollback recovery, invitation
+bootstrap, anti-entropy inventory reconciliation, Android runtime or
+production threat-model audit. Do not expose a public listener or use real
+financial data yet.
+
+## Encrypted trusted peer configuration
+
+The original `peer_config` module saves/loads an independent local file with
+XChaCha20-Poly1305 and a fresh OS-random 24-byte nonce per replacement.
+The caller supplies a dedicated high-entropy key (not the ledger key) and
+independently trusted group ID, local member ID and local endpoint ID as
+associated-data context. The encrypted file includes only provisioned
+endpoint/member mappings and bounded routing hints, not private keys or
+replicated financial data. Successful loading does not make a removed
+member authorized; every runtime session verifies current membership.
+
+Configuration accepts up to 64 distinct members/endpoints, at most eight
+addresses per endpoint, bounded canonical direct IP addresses, and
+credential-free HTTPS relay URL hints. No custom routes, insecure HTTP
+relay URLs, duplicate members/endpoints, or self/zero member pins. Files
+are at most 512 KiB; wrong keys/context, tamper, oversized or truncated
+files fail closed. Save explicitly replaces the file via a same-directory
+private temporary file, file sync, atomic rename and Unix directory sync.
+Trusted application-private directory and one writer are required. No
+rollback prevention, backup/restore protocol, key lifecycle, Android
+Keystore wrapping, endpoint secret persistence, or automatic route
+provisioning. An error after atomic rename can mean replacement happened.
+Adding a relay URL hint does not deploy or activate a relay.
 
 ## Verification
 
@@ -172,9 +257,14 @@ receipts, sequential two-epoch catch-up with restart and subsequent live
 batch, truncated closure retry, and removal denial. V3 covers automatic
 offer/pull/defer followed by live transfer, real scheduled delivery to
 two provisioned peers, unreachable-peer backoff with progress to another
-peer, and rejection of unprovisioned or removed peers. Scheduler unit tests
-cover caps, duplicate/invalid targets, round-robin selection, bounded backoff,
-idle wakeup and success reset. No paid relay or
+peer, and rejection of unprovisioned or removed peers. V4 adds both-direction
+live transfer, closure then fresh-session duplex, simultaneous three-member
+foreground convergence, idle stop/endpoint closure, and cancellation of a
+stalled session without dequeue. Scheduler unit tests cover caps,
+duplicate/invalid targets, round-robin selection, bounded backoff, idle
+wakeup and success reset. Encrypted peer configuration tests verify
+round-trip, nonce freshness, private file permissions on Unix, wrong key/
+context and tamper rejection, resource limits and invalid-update preservation. No paid relay or
 external account is used. Physical phones and WAN/CGNAT are not tested.
 
 The separate lockfile retains Iroh's Rust 1.91 minimum without changing the

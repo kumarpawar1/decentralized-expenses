@@ -17,6 +17,10 @@ mod sync;
 pub use sync::*;
 mod scheduler;
 pub use scheduler::*;
+mod runtime;
+pub use runtime::*;
+mod peer_config;
+pub use peer_config::*;
 
 pub const ALPN: &[u8] = b"decentralized-expenses/epoch-push/v1";
 const EXPORTER: &[u8] = b"EXPORTER-decentralized-expenses-peer-v1";
