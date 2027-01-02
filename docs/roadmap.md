@@ -90,3 +90,12 @@ removed peers blocked. Remaining: actual TLS/QUIC exporter integration,
 invitation/bootstrap and version negotiation over transport, chunking,
 connection scheduling, E2EE, key recovery and Android runtime.
 See [peer sessions](peer-sessions.md).
+
+Phase 2 fifteenth slice: independent Rust Iroh 1.2 QUIC adapter with actual
+TLS exporter binding, trusted endpoint/member pins, strict versioned
+one-event request/receipt framing, bounded receives, timeout/cancellation
+connection close and real relay-disabled loopback tests over encrypted
+SQLite journals. No Internet/Android runtime claims. Next: bounded multi-event
+replication with resumable historical catch-up, actual interrupted transfer,
+invitation and peer address policy, relay/CGNAT experiments and mobile build.
+See [Iroh transport](iroh-transport.md).

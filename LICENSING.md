@@ -21,3 +21,9 @@ Locked Cargo metadata inspected for all packages: new dependencies declare
 permissive alternatives (MIT, Apache-2.0, BSD; Unicode-3.0 where combined,
 and optional platform license alternatives). This is metadata inspection, not
 a comprehensive license-text, vulnerability, or release SBOM review.
+
+The original `expense-network/` Rust adapter and tests are AGPL-3.0-or-later.
+The independent lockfile pins Iroh 1.2.0 (MIT OR Apache-2.0); dependencies
+retain their licenses. This introduces a larger transitive dependency tree;
+a comprehensive license-text, security, and SBOM review is still required
+before redistribution of a production binary.
