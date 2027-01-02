@@ -99,3 +99,12 @@ SQLite journals. No Internet/Android runtime claims. Next: bounded multi-event
 replication with resumable historical catch-up, actual interrupted transfer,
 invitation and peer address policy, relay/CGNAT experiments and mobile build.
 See [Iroh transport](iroh-transport.md).
+
+Phase 2 sixteenth slice: versioned Rust Iroh batch push (32 events/1 MiB)
+and authenticated one-closure pull, exact response framing, durable
+event/closure-boundary resume with fresh sessions, real disconnect and
+truncated-frame tests, and current-member historical access checks. Existing
+v1 remains supported. Remaining: automatic scheduling and head/direction
+selection, byte-offset chunking, invitation/bootstrap and peer address policy,
+WAN/CGNAT and relay testing, Android transport runtime, dependency audit.
+See [Iroh transport](iroh-transport.md).

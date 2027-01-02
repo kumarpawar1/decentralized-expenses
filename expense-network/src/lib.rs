@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Experimental one-event, one-direction Iroh transport. Do not expose this
+//! Experimental bounded Iroh transport. Do not expose this
 //! API to untrusted callers: peer endpoint/member pins must be provisioned locally.
 use ed25519_dalek::SigningKey;
 use expense_ledger::{
@@ -12,6 +12,9 @@ use iroh::{
     EndpointId,
 };
 use std::time::Duration;
+
+mod sync;
+pub use sync::*;
 
 pub const ALPN: &[u8] = b"decentralized-expenses/epoch-push/v1";
 const EXPORTER: &[u8] = b"EXPORTER-decentralized-expenses-peer-v1";
@@ -50,12 +53,12 @@ impl Drop for Attempt<'_> {
     }
 }
 
-fn binding(conn: &Connection, pin: PeerPin, side: Side) -> Result<Id> {
-    if conn.remote_id() != pin.endpoint || conn.side() != side || conn.alpn() != ALPN {
+fn binding(conn: &Connection, pin: PeerPin, side: Side, alpn: &[u8]) -> Result<Id> {
+    if conn.remote_id() != pin.endpoint || conn.side() != side || conn.alpn() != alpn {
         return Err(NetworkError::PeerPin);
     }
     let mut bytes = [0; 32];
-    conn.export_keying_material(&mut bytes, EXPORTER, ALPN)
+    conn.export_keying_material(&mut bytes, EXPORTER, alpn)
         .map_err(|_| NetworkError::Transport)?;
     Ok(bytes)
 }
@@ -140,7 +143,7 @@ pub async fn push_once(
         success: false,
     };
     let result = tokio::time::timeout(DEADLINE, async {
-        let channel = binding(conn, pin, Side::Client)?;
+        let channel = binding(conn, pin, Side::Client, ALPN)?;
         let (mut send, mut recv) = conn.open_bi().await.map_err(|_| NetworkError::Transport)?;
         let peer = handshake(
             store,
@@ -199,7 +202,7 @@ pub async fn receive_once(
         success: false,
     };
     let result = tokio::time::timeout(DEADLINE, async {
-        let channel = binding(conn, pin, Side::Server)?;
+        let channel = binding(conn, pin, Side::Server, ALPN)?;
         let (mut send, mut recv) = conn
             .accept_bi()
             .await
