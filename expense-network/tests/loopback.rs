@@ -1318,3 +1318,209 @@ async fn foreground_shutdown_cancels_stalled_authenticated_attempt_without_deque
     assert_eq!(queued(&mut f).len(), 1);
     tokio::join!(a.close(), b.close());
 }
+
+fn command_draft(f: &Fixture) -> expense_network::ExpenseDraft {
+    expense_network::ExpenseDraft {
+        expected_head: f.group,
+        expense: [23; 32],
+        parent: None,
+        payload: Expense {
+            amount: 250,
+            currency: "EUR".into(),
+            note: "local command".into(),
+            paid: Allocation::from([(
+                hex_id(&member_id(&f.owner.verifying_key().to_bytes())),
+                250,
+            )]),
+            shares: Allocation::from([(
+                hex_id(&member_id(&f.member.verifying_key().to_bytes())),
+                250,
+            )]),
+        },
+    }
+}
+
+#[tokio::test]
+async fn application_commands_validate_retry_edit_and_cancel() {
+    use expense_network::{application_commands, run_with_commands, CommandError};
+    let mut f = Fixture::new();
+    let draft = command_draft(&f);
+    let mut canceled = draft.clone();
+    canceled.expense = [24; 32];
+    let a = endpoint().await;
+    let mut scheduler = PeerScheduler::new(vec![]).unwrap();
+    let (client, mut inbox) = application_commands();
+    drop(client.save_expense(canceled).unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let driver = async {
+        let initial = client.snapshot().unwrap().await.unwrap().unwrap();
+        assert_eq!(initial.projection.expenses.len(), 1);
+        let saved = client
+            .save_expense(draft.clone())
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.report.status, Status::Accepted);
+        let retry = client
+            .save_expense(draft.clone())
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry.event, saved.event);
+        assert_eq!(retry.report.status, Status::Duplicate);
+        let mut edit = draft.clone();
+        edit.parent = Some(saved.event);
+        edit.payload.note = "edited".into();
+        edit.payload.amount = 300;
+        *edit.payload.paid.values_mut().next().unwrap() = 300;
+        *edit.payload.shares.values_mut().next().unwrap() = 300;
+        let revised = client
+            .save_expense(edit.clone())
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(revised.report.status, Status::Accepted);
+        edit.payload.note = "stale edit".into();
+        assert!(matches!(
+            client.save_expense(edit).unwrap().await.unwrap(),
+            Err(CommandError::RevisionConflict)
+        ));
+        let mut stale = draft.clone();
+        stale.expected_head = [0; 32];
+        assert!(matches!(
+            client.save_expense(stale).unwrap().await.unwrap(),
+            Err(CommandError::StaleHead)
+        ));
+        let snapshot = client.snapshot().unwrap().await.unwrap().unwrap();
+        assert_eq!(snapshot.projection.expenses.len(), 2);
+        assert_eq!(
+            snapshot.projection.balances["EUR"][&hex_id(&snapshot.local_member)],
+            425
+        );
+        assert_eq!(
+            snapshot.projection.balances["EUR"].values().sum::<i128>(),
+            0
+        );
+        let selected = snapshot
+            .projection
+            .expenses
+            .iter()
+            .find(|e| e.id == draft.expense)
+            .unwrap();
+        assert_eq!(selected.selected, Some(revised.event));
+        assert_eq!(selected.payload.as_ref().unwrap().note, "edited");
+        stop.send(()).unwrap();
+        snapshot.projection
+    };
+    let (result, projection) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            run_with_commands(
+                &a,
+                &mut scheduler,
+                &mut f.a,
+                &f.owner,
+                &mut inbox,
+                async {
+                    let _ = stopped.await;
+                },
+                |_| panic!("idle")
+            ),
+            driver
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, RuntimeStop::Shutdown);
+    assert_eq!(f.a.ledger().unwrap().projection().unwrap(), projection);
+    a.close().await;
+}
+
+#[test]
+fn application_mailbox_is_bounded_and_rejects_oversize() {
+    use expense_network::{application_commands, CommandError, COMMAND_CAPACITY};
+    let f = Fixture::new();
+    let (client, inbox) = application_commands();
+    let mut draft = command_draft(&f);
+    draft.payload.note = "x".repeat(1025);
+    assert!(matches!(
+        client.save_expense(draft),
+        Err(CommandError::TooLarge)
+    ));
+    let _queued: Vec<_> = (0..COMMAND_CAPACITY)
+        .map(|_| client.snapshot().unwrap())
+        .collect();
+    assert!(matches!(client.snapshot(), Err(CommandError::QueueFull)));
+    drop(inbox);
+    assert!(matches!(
+        client.snapshot(),
+        Err(CommandError::RuntimeClosed)
+    ));
+}
+
+#[tokio::test]
+async fn application_save_propagates_between_live_runtimes() {
+    use expense_network::{application_commands, run_with_commands};
+    use std::{cell::Cell, time::Duration};
+    let mut f = Fixture::new();
+    let draft = command_draft(&f);
+    let (a, b) = tokio::join!(endpoint(), endpoint());
+    let (owner, member) = if a.id() < b.id() { (&a, &b) } else { (&b, &a) };
+    let mut sa = PeerScheduler::new(vec![target(member, &f.member)]).unwrap();
+    let mut sb = PeerScheduler::new(vec![target(owner, &f.owner)]).unwrap();
+    let (ca, mut ia) = application_commands();
+    let (cb, mut ib) = application_commands();
+    let done = Cell::new(false);
+    let stop = || async {
+        while !done.get() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let driver = async {
+        let saved = ca
+            .save_expense(draft.clone())
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.report.status, Status::Accepted);
+        loop {
+            let other = cb.snapshot().unwrap().await.unwrap().unwrap();
+            if other
+                .projection
+                .expenses
+                .iter()
+                .any(|e| e.id == draft.expense && e.selected == Some(saved.event))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        done.set(true);
+    };
+    let (ra, rb, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(
+            run_with_commands(owner, &mut sa, &mut f.a, &f.owner, &mut ia, stop(), |_| {}),
+            run_with_commands(
+                member,
+                &mut sb,
+                &mut f.b,
+                &f.member,
+                &mut ib,
+                stop(),
+                |_| {}
+            ),
+            driver
+        )
+    })
+    .await
+    .expect("live application command replicated");
+    assert_eq!((ra, rb), (RuntimeStop::Shutdown, RuntimeStop::Shutdown));
+    assert_eq!(
+        f.a.ledger().unwrap().projection().unwrap(),
+        f.b.ledger().unwrap().projection().unwrap()
+    );
+    tokio::join!(a.close(), b.close());
+}

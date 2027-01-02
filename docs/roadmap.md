@@ -133,3 +133,12 @@ local edits while networking, endpoint secret/Android Keystore lifecycle,
 invitation bootstrap, relay and WAN/CGNAT verification, offline mailbox,
 byte-offset resume, production anti-entropy, admission rate limits,
 Android FFI/runtime and UI. See [Iroh transport](iroh-transport.md).
+
+Phase 3 first slice: bounded trusted local application command mailbox for
+the foreground actor, including current-group snapshots, signed expense
+creation/editing, stale-head and revision guards, exact retry deduplication
+and propagation to another live runtime. Full network library Android
+ARM64 build gate in CI. Remaining: responsive cancellation/latency policy,
+settlement/delete/conflict/membership commands, JNI/Kotlin API and lifecycle,
+Android UI, secure endpoint/key storage, invitation and WAN relay testing.
+See [Iroh transport](iroh-transport.md).
