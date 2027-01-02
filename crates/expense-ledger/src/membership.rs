@@ -320,6 +320,9 @@ impl MembershipHistory {
             forked: false,
         })
     }
+    pub fn group(&self) -> Id {
+        self.group
+    }
     pub fn current(&self) -> Result<&MembershipSnapshot> {
         if self.forked {
             return Err(LedgerError::MembershipFork);

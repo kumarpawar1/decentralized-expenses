@@ -1044,3 +1044,145 @@ fn failed_catchup_finalization_is_restart_retryable() {
         s.ledger().unwrap().projection().unwrap()
     );
 }
+
+const SESSION_BINDING: Id = [55; 32]; // Synthetic exporter only.
+fn authenticate_pair(
+    a: &mut EpochStore,
+    b: &mut EpochStore,
+    f: &Fixture,
+) -> (AuthenticatedPeer, AuthenticatedPeer) {
+    let owner = f.genesis.body.owner;
+    let member = SigningKey::from_bytes(&[2; 32]);
+    let ah = a
+        .begin_peer(owner, f.member, PeerRole::Initiator, SESSION_BINDING)
+        .unwrap();
+    let bh = b
+        .begin_peer(f.member, owner, PeerRole::Responder, SESSION_BINDING)
+        .unwrap();
+    let aw = ah.hello_wire().unwrap();
+    let bw = bh.hello_wire().unwrap();
+    let ap = ah.prove(&bw, &f.owner).unwrap();
+    let bp = bh.prove(&aw, &member).unwrap();
+    let aw = ap.proof_wire().to_vec();
+    let bw = bp.proof_wire().to_vec();
+    (
+        a.finish_peer(ap, &bw, SESSION_BINDING).unwrap(),
+        b.finish_peer(bp, &aw, SESSION_BINDING).unwrap(),
+    )
+}
+
+#[test]
+fn authenticated_peer_queue_and_receipts_are_bound_to_connection_and_direction() {
+    let a_dir = Temp::new();
+    let b_dir = Temp::new();
+    let f = Fixture::new();
+    let mut a = f.create(&a_dir);
+    let mut b = f.create(&b_dir);
+    let (pa, pb) = authenticate_pair(&mut a, &mut b, &f);
+    let e = f.event(1, None);
+    ingest(&mut a, &e);
+    assert!(a.peer_outbox(&pa, [56; 32], 10).is_err());
+    let batch = a.peer_outbox(&pa, SESSION_BINDING, 10).unwrap();
+    assert_eq!(batch.len(), 1);
+    b.peer_ingest_event(&pb, SESSION_BINDING, &batch[0].wire)
+        .unwrap();
+    let key = SigningKey::from_bytes(&[2; 32]);
+    let receipt = DeliveryReceipt::sign(
+        b.peer_delivery_body(&pb, SESSION_BINDING, e.id).unwrap(),
+        &key,
+    )
+    .unwrap();
+    let backwards = DeliveryReceipt::sign(
+        a.delivery_body(f.member, f.genesis.body.owner, e.id)
+            .unwrap(),
+        &f.owner,
+    )
+    .unwrap();
+    assert!(a
+        .peer_record_receipt(&pa, SESSION_BINDING, &backwards.to_wire().unwrap())
+        .is_err());
+    assert!(a
+        .peer_record_receipt(&pa, SESSION_BINDING, &receipt.to_wire().unwrap())
+        .unwrap());
+    assert!(a.peer_outbox(&pa, SESSION_BINDING, 10).unwrap().is_empty());
+    assert_eq!(
+        a.ledger().unwrap().projection().unwrap(),
+        b.ledger().unwrap().projection().unwrap()
+    );
+}
+
+#[test]
+fn authenticated_misaligned_peers_can_catch_up_but_must_reauthenticate_before_live_sync() {
+    let a_dir = Temp::new();
+    let b_dir = Temp::new();
+    let f = Fixture::new();
+    let mut a = f.create(&a_dir);
+    let mut b = f.create(&b_dir);
+    let e = f.event(1, None);
+    let c = f.viewer(std::slice::from_ref(&e));
+    membership(&mut a, &c);
+    a.finalize(c.id, &[e]).unwrap();
+    let (pa, pb) = authenticate_pair(&mut a, &mut b, &f);
+    assert!(!pa.aligned());
+    assert!(!pb.aligned());
+    assert_eq!(pb.remote_applied_head(), c.id);
+    assert!(a.peer_outbox(&pa, SESSION_BINDING, 10).is_err());
+    let bundle = a
+        .peer_export_catchup(&pa, SESSION_BINDING, f.genesis.id)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        b.peer_apply_catchup(&pb, SESSION_BINDING, &bundle).unwrap(),
+        expense_store::CatchupStatus::Applied(_)
+    ));
+    assert!(b.peer_apply_catchup(&pb, SESSION_BINDING, &bundle).is_err());
+    assert!(b.peer_outbox(&pb, SESSION_BINDING, 10).is_err());
+    let (pa, pb) = authenticate_pair(&mut a, &mut b, &f);
+    assert!(pa.aligned());
+    assert!(pb.aligned());
+    let mut body = f.event(2, None).body;
+    body.epoch = 1;
+    let fresh = EpochEvent::sign(c.id, body, &f.owner).unwrap();
+    ingest(&mut a, &fresh);
+    let batch = a.peer_outbox(&pa, SESSION_BINDING, 10).unwrap();
+    b.peer_ingest_event(&pb, SESSION_BINDING, &batch[0].wire)
+        .unwrap();
+    assert_eq!(
+        a.ledger().unwrap().projection().unwrap(),
+        b.ledger().unwrap().projection().unwrap()
+    );
+}
+
+#[test]
+fn authenticated_session_stops_on_membership_removal_and_stale_writer() {
+    let a_dir = Temp::new();
+    let b_dir = Temp::new();
+    let f = Fixture::new();
+    let mut a = f.create(&a_dir);
+    let mut b = f.create(&b_dir);
+    let (pa, pb) = authenticate_pair(&mut a, &mut b, &f);
+    let mut stale = f.open(&a_dir);
+    let remove = f.remove(&[]);
+    a.peer_ingest_membership(&pa, SESSION_BINDING, &remove.to_wire().unwrap())
+        .unwrap();
+    assert!(a.peer_outbox(&pa, SESSION_BINDING, 10).is_err());
+    assert!(matches!(
+        stale.peer_outbox(&pa, SESSION_BINDING, 10),
+        Err(StoreError::StaleWriter)
+    ));
+    b.peer_ingest_membership(&pb, SESSION_BINDING, &remove.to_wire().unwrap())
+        .unwrap();
+    b.finalize(remove.id, &[]).unwrap();
+    assert!(b
+        .begin_peer(
+            f.member,
+            f.genesis.body.owner,
+            PeerRole::Responder,
+            SESSION_BINDING
+        )
+        .is_err());
+    a.finalize(remove.id, &[]).unwrap();
+    assert!(a
+        .peer_export_catchup(&pa, SESSION_BINDING, f.genesis.id)
+        .is_err());
+}

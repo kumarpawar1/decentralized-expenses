@@ -32,6 +32,7 @@ pub enum LedgerError {
     NonConcurrentParents,
     RejectedParent,
     ResourceLimit,
+    Randomness,
     Money(MoneyError),
 }
 impl From<MoneyError> for LedgerError {
