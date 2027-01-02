@@ -1,0 +1,22 @@
+[package]
+name = "expense-network"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+license = "AGPL-3.0-or-later"
+publish = false
+
+# Independent lockfile/toolchain: the portable ledger keeps its Rust 1.85 MSRV.
+[workspace]
+resolver = "3"
+
+[dependencies]
+expense-ledger = { path = "../crates/expense-ledger" }
+expense-store = { path = "../crates/expense-store" }
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std", "zeroize"] }
+iroh = { version = "=1.2.0", default-features = false, features = ["tls-ring"] }
+tokio = { version = "1", features = ["time", "macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+expense-money = { path = "../crates/expense-money" }
+tempfile = "3"
