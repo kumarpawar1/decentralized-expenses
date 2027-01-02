@@ -120,3 +120,16 @@ of inbound/outbound work and concurrency, persistent identity/address
 configuration and retry policy, byte-offset chunking, invitation/bootstrap,
 WAN/CGNAT relay testing, Android runtime and production review.
 See [Iroh transport](iroh-transport.md).
+
+Phase 2 eighteenth slice: v4 duplex live batches under one authenticated
+connection (individually signed receipts, bounded completion marker),
+serialized foreground runtime with deterministic per-pair dialer election,
+shutdown cancellation and bounded inbound/outbound attempts; real
+three-runtime convergence tests. Local trusted peer pin/address
+configuration is encrypted and atomically replaced using existing locked
+crypto/tempfile dependencies, separately keyed and bound to local group
+and identity. Remaining: application command queue and responsive
+local edits while networking, endpoint secret/Android Keystore lifecycle,
+invitation bootstrap, relay and WAN/CGNAT verification, offline mailbox,
+byte-offset resume, production anti-entropy, admission rate limits,
+Android FFI/runtime and UI. See [Iroh transport](iroh-transport.md).

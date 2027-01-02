@@ -105,6 +105,14 @@ impl PeerScheduler {
         self.statuses().map(|status| status.next_due).min()
     }
 
+    /// Runtime elects only the lower endpoint ID as dialer for a given pair.
+    pub(crate) fn next_runtime_due(&self, local: EndpointId) -> Option<Instant> {
+        self.statuses()
+            .filter(|s| local < s.endpoint)
+            .map(|s| s.next_due)
+            .min()
+    }
+
     /// Wake idle or deferred healthy peers when trusted local state changes.
     /// Do not bypass failure backoff (or reset the failure counter).
     pub fn notify_local_change(&mut self) {
@@ -118,6 +126,9 @@ impl PeerScheduler {
                 && match &status.last_result {
                     Some(Ok(SyncStep::Deferred)) => true,
                     Some(Ok(SyncStep::Batch(ids))) => ids.is_empty(),
+                    Some(Ok(SyncStep::Duplex { sent, received })) => {
+                        sent.is_empty() && received.is_empty()
+                    }
                     _ => false,
                 }
             {
@@ -150,10 +161,16 @@ impl PeerScheduler {
     }
 
     fn due_index(&mut self, now: Instant) -> Option<usize> {
+        self.due_index_for(now, None)
+    }
+
+    fn due_index_for(&mut self, now: Instant, local: Option<EndpointId>) -> Option<usize> {
         let len = self.entries.len();
         for offset in 0..len {
             let index = (self.cursor + offset) % len;
-            if self.entries[index].status.next_due <= now {
+            if self.entries[index].status.next_due <= now
+                && local.is_none_or(|id| id < self.entries[index].target.address.id)
+            {
                 self.cursor = (index + 1) % len;
                 return Some(index);
             }
@@ -178,6 +195,9 @@ impl PeerScheduler {
         let previous = &self.entries[index].status;
         let (failures, delay) = match &result {
             Ok(SyncStep::Batch(ids)) if ids.is_empty() => {
+                (0, self.jittered(IDLE_DELAY, previous.endpoint, 0))
+            }
+            Ok(SyncStep::Duplex { sent, received }) if sent.is_empty() && received.is_empty() => {
                 (0, self.jittered(IDLE_DELAY, previous.endpoint, 0))
             }
             Ok(SyncStep::Deferred) => (0, self.jittered(IDLE_DELAY, previous.endpoint, 0)),
@@ -208,7 +228,19 @@ impl PeerScheduler {
     ) -> Option<PeerStatus> {
         let index = self.due_index(Instant::now())?;
         let target = self.entries[index].target.clone();
-        let result = dial_and_sync(endpoint, store, key, &target).await;
+        let result = dial_and_sync(endpoint, store, key, &target, AUTO_ALPN).await;
+        Some(self.record(index, Instant::now(), result))
+    }
+
+    pub(crate) async fn run_runtime_due(
+        &mut self,
+        endpoint: &Endpoint,
+        store: &mut EpochStore,
+        key: &SigningKey,
+    ) -> Option<PeerStatus> {
+        let index = self.due_index_for(Instant::now(), Some(endpoint.id()))?;
+        let target = self.entries[index].target.clone();
+        let result = dial_and_sync(endpoint, store, key, &target, DUPLEX_ALPN).await;
         Some(self.record(index, Instant::now(), result))
     }
 }
@@ -218,6 +250,7 @@ async fn dial_and_sync(
     store: &mut EpochStore,
     key: &SigningKey,
     target: &PeerTarget,
+    alpn: &[u8],
 ) -> Result<SyncStep> {
     let local = member_id(&key.verifying_key().to_bytes());
     // If already aware of removal or fork, don't dial this target. The
@@ -237,12 +270,16 @@ async fn dial_and_sync(
     }
     let conn = tokio::time::timeout(
         DIAL_DEADLINE,
-        endpoint.connect(target.address.clone(), AUTO_ALPN),
+        endpoint.connect(target.address.clone(), alpn),
     )
     .await
     .map_err(|_| NetworkError::Deadline)?
     .map_err(|_| NetworkError::Transport)?;
-    let result = auto_step(&conn, store, key, target.pin()).await;
+    let result = if alpn == DUPLEX_ALPN {
+        duplex_step(&conn, store, key, target.pin()).await
+    } else {
+        auto_step(&conn, store, key, target.pin()).await
+    };
     if result.is_ok() {
         // Initiator has received the complete response, including FIN.
         conn.close(0u32.into(), b"sync complete");

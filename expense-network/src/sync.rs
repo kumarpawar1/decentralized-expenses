@@ -333,11 +333,15 @@ async fn serve_closure(
 /// V3 adds automatic head-based selection and an offered historical closure.
 /// V2 remains unchanged on its own ALPN.
 pub const AUTO_ALPN: &[u8] = b"decentralized-expenses/epoch-auto/v3";
+/// V4 exchanges bounded live batches in both directions on one connection.
+pub const DUPLEX_ALPN: &[u8] = b"decentralized-expenses/epoch-duplex/v4";
+const DUPLEX_DONE: &[u8] = b"expense-duplex/v4/done";
 const OFFER: u8 = 3;
 const DEFER: u8 = 4;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SyncStep {
     Batch(Vec<Id>),
+    Duplex { sent: Vec<Id>, received: Vec<Id> },
     PulledClosure(Id),
     OfferedClosure(Id),
     Deferred,
@@ -346,6 +350,7 @@ pub enum SyncStep {
 #[derive(Debug, PartialEq, Eq)]
 pub enum AutoServed {
     Existing(Served),
+    Duplex { sent: Vec<Id>, received: Vec<Id> },
     ReceivedClosure(Id),
     Deferred,
 }
@@ -401,12 +406,33 @@ pub async fn auto_step(
     key: &SigningKey,
     pin: PeerPin,
 ) -> Result<SyncStep> {
+    auto_step_for(conn, store, key, pin, AUTO_ALPN).await
+}
+
+/// V4 uses the same closure/defer logic, but aligned peers exchange one
+/// bounded batch each. The connection owner closes only after completion.
+pub async fn duplex_step(
+    conn: &Connection,
+    store: &mut EpochStore,
+    key: &SigningKey,
+    pin: PeerPin,
+) -> Result<SyncStep> {
+    auto_step_for(conn, store, key, pin, DUPLEX_ALPN).await
+}
+
+async fn auto_step_for(
+    conn: &Connection,
+    store: &mut EpochStore,
+    key: &SigningKey,
+    pin: PeerPin,
+    alpn: &[u8],
+) -> Result<SyncStep> {
     let mut guard = Attempt {
         conn,
         success: false,
     };
     let result = tokio::time::timeout(DEADLINE, async {
-        let channel = binding(conn, pin, Side::Client, AUTO_ALPN)?;
+        let channel = binding(conn, pin, Side::Client, alpn)?;
         let (mut send, mut recv) = conn.open_bi().await.map_err(|_| NetworkError::Transport)?;
         let peer = handshake(
             store,
@@ -419,9 +445,42 @@ pub async fn auto_step(
         )
         .await?;
         match plan(store, &peer)? {
-            Plan::Batch => Ok(SyncStep::Batch(
-                send_batch(store, &peer, channel, &mut send, &mut recv).await?,
-            )),
+            Plan::Batch => {
+                let sent = send_batch(store, &peer, channel, &mut send, &mut recv).await?;
+                if alpn != DUPLEX_ALPN {
+                    return Ok(SyncStep::Batch(sent));
+                }
+                // The same authenticated QUIC connection carries a second
+                // stream in the opposite direction. No membership mutation
+                // is permitted by live batch admission.
+                let (mut send, mut recv) = conn
+                    .accept_bi()
+                    .await
+                    .map_err(|_| NetworkError::Transport)?;
+                let mut op = [0; 1];
+                read(&mut recv, &mut op).await?;
+                if op[0] != BATCH {
+                    return Err(NetworkError::Protocol);
+                }
+                let Served::Batch(received) =
+                    receive_batch(store, key, &peer, channel, &mut send, &mut recv).await?
+                else {
+                    return Err(NetworkError::Protocol);
+                };
+                // Do not close QUIC until the responder confirms it has
+                // processed the signed reverse receipts and finished.
+                let mut done_stream = conn
+                    .accept_uni()
+                    .await
+                    .map_err(|_| NetworkError::Transport)?;
+                let mut done = [0; DUPLEX_DONE.len()];
+                read(&mut done_stream, &mut done).await?;
+                eof(&mut done_stream).await?;
+                if done != DUPLEX_DONE {
+                    return Err(NetworkError::Protocol);
+                }
+                Ok(SyncStep::Duplex { sent, received })
+            }
             Plan::Pull => Ok(SyncStep::PulledClosure(
                 pull_closure(store, &peer, channel, &mut send, &mut recv).await?,
             )),
@@ -469,12 +528,31 @@ pub async fn serve_auto(
     key: &SigningKey,
     pin: PeerPin,
 ) -> Result<AutoServed> {
+    serve_auto_for(conn, store, key, pin, AUTO_ALPN).await
+}
+
+pub async fn serve_duplex(
+    conn: &Connection,
+    store: &mut EpochStore,
+    key: &SigningKey,
+    pin: PeerPin,
+) -> Result<AutoServed> {
+    serve_auto_for(conn, store, key, pin, DUPLEX_ALPN).await
+}
+
+async fn serve_auto_for(
+    conn: &Connection,
+    store: &mut EpochStore,
+    key: &SigningKey,
+    pin: PeerPin,
+    alpn: &[u8],
+) -> Result<AutoServed> {
     let mut guard = Attempt {
         conn,
         success: false,
     };
     let result = tokio::time::timeout(DEADLINE, async {
-        let channel = binding(conn, pin, Side::Server, AUTO_ALPN)?;
+        let channel = binding(conn, pin, Side::Server, alpn)?;
         let (mut send, mut recv) = conn
             .accept_bi()
             .await
@@ -492,9 +570,22 @@ pub async fn serve_auto(
         let mut op = [0; 1];
         read(&mut recv, &mut op).await?;
         match op[0] {
-            BATCH => Ok(AutoServed::Existing(
-                receive_batch(store, key, &peer, channel, &mut send, &mut recv).await?,
-            )),
+            BATCH => {
+                let first = receive_batch(store, key, &peer, channel, &mut send, &mut recv).await?;
+                if alpn != DUPLEX_ALPN {
+                    return Ok(AutoServed::Existing(first));
+                }
+                let Served::Batch(received) = first else {
+                    return Err(NetworkError::Protocol);
+                };
+                let (mut send, mut recv) =
+                    conn.open_bi().await.map_err(|_| NetworkError::Transport)?;
+                let sent = send_batch(store, &peer, channel, &mut send, &mut recv).await?;
+                let mut done = conn.open_uni().await.map_err(|_| NetworkError::Transport)?;
+                write(&mut done, DUPLEX_DONE).await?;
+                finish(&mut done)?;
+                Ok(AutoServed::Duplex { sent, received })
+            }
             CLOSURE => Ok(AutoServed::Existing(
                 serve_closure(store, &peer, channel, &mut send, &mut recv).await?,
             )),
