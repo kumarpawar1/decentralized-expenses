@@ -1,9 +1,10 @@
 # Epoch-aware financial ledger prototype
 
-This is an experimental **in-memory** integration of the signed membership
-history with the financial ledger. It does not replace the legacy epoch-zero
-ledger or its SQLite adapter yet. No real data, WAN synchronization or group
-encryption is authorized.
+This is an experimental integration of the signed membership history with
+the financial ledger, with a separate encrypted epoch-aware SQLite adapter
+(see [local store](local-store.md)). It does not replace the legacy
+epoch-zero ledger or its adapter. No real data, WAN synchronization or
+group encryption is authorized.
 
 ## Event authorization
 
@@ -52,15 +53,36 @@ offline. Local observations omitted by the signed inventory are reported as
 IDs; the application **must preserve their envelope bytes** for review and
 possible resubmission as new events where allowed. A stale event arriving
 subsequently is rejected without changing balances. This implementation
-does not yet persist or expose a durable quarantine. It does not imply
+has a durable quarantine for observed omitted events in the epoch store.
+It does not imply
 immediate revocation on disconnected replicas.
 
 ## Conservative financial rules
 
-- Sealed expenses and tombstones cannot be edited, deleted or recreated at
-  the same object ID in later epochs. This deliberately conservative
-  first policy avoids a newly admitted writer silently changing historical
-  balances. An explicit cross-epoch correction protocol is future work.
+- Ordinary edits, deletes and creates cannot modify a sealed expense.
+  Explicit signed `CorrectSealed` (kind 6) revisions can replace or void an
+  active, single-head finalized expense without altering any earlier
+  signed record or inventory. Only a current administrator can correct.
+  The first correction must reference the exact sealed head; subsequent
+  corrections may reference current-epoch corrections to the same object,
+  including multiple concurrent parents for explicit resolution. Legacy
+  fixed-roster events refuse this operation, and older epoch implementations
+  do not recognize it: feature negotiation is still required before use.
+- Correction payloads use the same validated allocations as ordinary
+  expenses and must retain the sealed currency. Every prior payer and
+  beneficiary must still be a current member; new allocations must also
+  use current members. This is intentionally conservative: no correction
+  of departed-member allocations, sealed tombstones or already-conflicted
+  sealed objects. No multi-party consent or correction reason workflow is
+  implemented; current administrators are trusted to make the revision.
+- Concurrent correction heads project the exact pre-correction-epoch
+  finalized amount until explicitly resolved, even when concurrent merges
+  have multiple common ancestors. A signed void is a correction with no
+  payload; it removes the expense from current balances but retains the
+  historical record. The last finalized projection is separately available
+  via `sealed_projection()` when membership is ready. Sealing an unresolved
+  conflict retains its fallback but prevents another correction in later
+  epochs; the UI must require resolution before closure in a future release.
 - Historical participant identities and balances remain in the projection
   after removal. New expense allocations and new payment proposals may
   reference only current members. A removed participant cannot record a new
@@ -79,10 +101,10 @@ immediate revocation on disconnected replicas.
 
 ## Remaining integration
 
-Persist epoch events, signed membership changes, exact closure inventories,
-fork evidence, missing-data state and quarantine atomically in encrypted
-SQLite; provide rollback/checkpoint and recovery policies. The existing
-SQLite adapter continues to accept legacy events only. Wire negotiation,
+Epoch events, signed membership changes, exact closure inventories, fork
+evidence and quarantine are persisted in the separate epoch-aware journal.
+Remaining: rollback/checkpoint and recovery policies, departed-member
+settlement authorization, correction consent/review, wire negotiation,
 bounded synchronization and retransmission, group encryption/key rotation,
 owner succession, and Android Keystore/FFI remain open. No installable APK
 or production security claim.

@@ -336,3 +336,69 @@ fn stale_writer_cannot_finalize_and_oversized_closure_rejected() {
     ));
     assert!(matches!(b.ledger(), Err(StoreError::ReopenRequired)));
 }
+
+#[test]
+fn signed_correction_survives_restart_and_omitted_revision_is_quarantined() {
+    let t = Temp::new();
+    let f = Fixture::new();
+    let mut s = f.create(&t);
+    let original = f.event(1, None);
+    let first = f.viewer(std::slice::from_ref(&original));
+    membership(&mut s, &first);
+    s.finalize(first.id, std::slice::from_ref(&original))
+        .unwrap();
+    let make = |amount: i64| {
+        let mut body = original.body.clone();
+        body.epoch = 1;
+        body.kind = Kind::CorrectSealed;
+        body.parents = vec![original.id];
+        let payload = body.payload.as_mut().unwrap();
+        payload.amount = amount;
+        payload.paid.values_mut().for_each(|n| *n = amount);
+        payload.shares.values_mut().for_each(|n| *n = amount);
+        EpochEvent::sign(first.id, body, &f.owner).unwrap()
+    };
+    let correct = make(150);
+    let omitted = make(200);
+    ingest(&mut s, &correct);
+    drop(s);
+    let mut s = f.open(&t);
+    assert_eq!(
+        s.ledger().unwrap().sealed_projection().unwrap().balances["EUR"][&hex_id(&f.member)],
+        -100
+    );
+    assert_eq!(
+        s.ledger().unwrap().projection().unwrap().balances["EUR"][&hex_id(&f.member)],
+        -150
+    );
+    ingest(&mut s, &omitted);
+    assert!(s.ledger().unwrap().projection().unwrap().expenses[0].conflict);
+    assert_eq!(
+        s.ledger().unwrap().projection().unwrap().balances["EUR"][&hex_id(&f.member)],
+        -100
+    );
+    let second = f.change(
+        first.id,
+        1,
+        std::slice::from_ref(&correct),
+        MembershipAction::Remove { member: f.member },
+    );
+    membership(&mut s, &second);
+    s.finalize(second.id, std::slice::from_ref(&correct))
+        .unwrap();
+    drop(s);
+    let s = f.open(&t);
+    assert_eq!(
+        s.ledger().unwrap().projection().unwrap().balances["EUR"][&hex_id(&f.member)],
+        -150
+    );
+    assert_eq!(
+        s.ledger().unwrap().sealed_projection().unwrap().expenses[0].selected,
+        Some(correct.id)
+    );
+    assert_eq!(
+        s.quarantine().unwrap()[&omitted.id],
+        omitted.to_wire().unwrap()
+    );
+    assert_eq!(s.ledger().unwrap().inventory().unwrap().len(), 2);
+}

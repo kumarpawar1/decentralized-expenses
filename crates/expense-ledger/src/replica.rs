@@ -163,7 +163,9 @@ impl Ledger {
                 return Err(LedgerError::Forbidden);
             }
         }
-        if event.body.kind == Kind::Resolve {
+        if event.body.kind == Kind::Resolve
+            || (event.body.kind == Kind::CorrectSealed && event.body.parents.len() > 1)
+        {
             for p in &event.body.parents {
                 let ancestors = self.ancestors(*p);
                 if event
@@ -250,6 +252,20 @@ impl Ledger {
                     if common.is_empty() {
                         break;
                     }
+                }
+                // Competing corrections must never erase the finalized
+                // amount, even when concurrent merges have multiple common
+                // maxima. Until explicitly resolved, use the unique
+                // pre-correction-epoch head (the sealed baseline). Epoch
+                // admission guarantees this ancestor exists and is unique.
+                let first = &self.events[&heads[0]].body;
+                if first.kind == Kind::CorrectSealed
+                    && heads.iter().all(|h| {
+                        let body = &self.events[h].body;
+                        body.kind == Kind::CorrectSealed && body.epoch == first.epoch
+                    })
+                {
+                    common.retain(|p| self.events[p].body.epoch < first.epoch);
                 }
                 // The common set is ancestor-closed. A common node is maximal
                 // iff no direct child in the common set references it.
